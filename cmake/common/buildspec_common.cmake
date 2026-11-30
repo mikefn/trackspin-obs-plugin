@@ -48,13 +48,16 @@ endfunction()
 
 # _setup_obs_studio: Create obs-studio build project, then build libobs and obs-frontend-api
 function(_setup_obs_studio)
-  if(NOT libobs_DIR)
+  # Windows: always start from a clean cache. Configuring OBS for ARM64 also configures build_x64 as its helper
+  # (OBS_PARENT_ARCHITECTURE=ARM64, no obs-frontend-api). With build folders kept between runs (winbuild), the next
+  # x64 build would reuse that cache and fail.
+  if(NOT libobs_DIR OR OS_WINDOWS)
     set(_is_fresh --fresh)
   endif()
 
   if(OS_WINDOWS)
     set(_cmake_generator "${CMAKE_GENERATOR}")
-    set(_cmake_arch "-A ${arch},version=${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
+    set(_cmake_arch "-A ${CMAKE_VS_PLATFORM_NAME},version=${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
     set(_cmake_extra "-DCMAKE_SYSTEM_VERSION=${CMAKE_SYSTEM_VERSION} -DCMAKE_ENABLE_SCRIPTING=OFF")
   elseif(OS_MACOS)
     set(_cmake_generator "Xcode")

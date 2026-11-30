@@ -1,4 +1,4 @@
-tree HEAD:.github/scripts/utils.pwsh
+tree 4b32973:.github/scripts/utils.pwsh
 
 Ensure-Location.ps1
 Invoke-External.ps1

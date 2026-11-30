@@ -18,7 +18,7 @@ struct RuntimeOptions {
 	bool youtube = false;
 	bool otherPlayers = true;
 	bool videoPlayers = false;
-	bool browser_without_extension = true;
+	bool browser_without_extension = false;
 	bool demo = false;
 	std::vector<std::string> blocklist; // «Не показывать»: исполнители и треки
 	std::string output_dir;             // папка для текстовых файлов; пусто — выключено
@@ -29,8 +29,27 @@ bool runtime_start();
 void runtime_stop();
 // Настройки общие; применяются из свойств источника «Сейчас играет» (последний изменённый — главный).
 void runtime_set_options(const RuntimeOptions &opts);
+// OBS has no Browser source, so the card can't be drawn: the agent explains it in a dialog over OBS once per session
+// (deferred while streaming or recording).
+void runtime_notice_no_browser();
 // Адрес агента вида http://127.0.0.1:48210 или пустая строка, если агент не запущен.
 std::string runtime_base_url();
+// "Local port" (global plugin setting in plugin_config\trackspin\settings.json): 0 = automatic, else 1024-65535.
+// A change is saved and the agent restarts on the new port about 1.5 s later (typing a number changes it per digit).
+int runtime_manual_port();
+// obs_module_config_path(sub) as an absolute UTF-8 path. Portable OBS gives a path relative to its working folder
+// (bin\64bit); the agent and helper processes run elsewhere, so they need absolute paths.
+std::string runtime_config_path(const char *sub);
+void runtime_set_manual_port(int port);
+// Microsoft Store build (store-package.txt next to the plugin): the Store updates it, so no update check.
+bool runtime_is_store();
+// "Check for updates" (global plugin setting "checkUpdates" in settings.json, on by default; website build only):
+// the agent asks trackspin.app for the latest version once a day and /api/health reports "updateAvailable".
+bool runtime_check_updates();
+void runtime_set_check_updates(bool on);
+// agent-<pid>.status.json written by the agent: the chosen port and the result for every port tried (busy and by
+// whom, reserved by Windows and in which range). Empty when the agent hasn't written it.
+std::string runtime_port_status();
 // GET к агенту (для строки состояния в свойствах источника). Пустая строка — агент недоступен.
 std::string runtime_get(const char *path);
 

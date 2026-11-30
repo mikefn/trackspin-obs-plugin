@@ -29,6 +29,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <obs-frontend-api.h>
 #endif
 #include <plugin-support.h>
 
@@ -47,12 +48,14 @@ namespace {
 constexpr const char *kSourceId = "trackspin_card";
 constexpr const char *kThemeCompact = "compact";
 constexpr const char *kThemeVinyl = "vinyl";
+constexpr const char *kThemeStrip = "strip";
 
 // Внешний вид карточки — всё, что уходит в адрес страницы виджета.
 struct Look {
 	std::string theme = kThemeCompact;
 	std::string layout = "horizontal";
 	std::string bg = "dark";
+	int bg_alpha = 0; // прозрачность фона, %: 0 — как задумано темой, 100 — без фона и тени
 	std::string font = "system";
 	std::string accent; // RRGGBB или пусто — цвет темы
 	std::string time = "off"; // время трека: off|elapsed|remaining|elapsed_total|elapsed_remaining
@@ -60,6 +63,7 @@ struct Look {
 	int show_for = 0; // секунд после смены трека; 0 — показывать всегда
 	bool hide_on_pause = false;
 	bool show_progress = true;
+	bool outline = false; // thin light edge around the card
 };
 
 struct ThemeSize {
@@ -71,6 +75,8 @@ struct ThemeSize {
 ThemeSize look_size(const Look &look)
 {
 	const bool vinyl = look.theme == kThemeVinyl;
+	if (look.theme == kThemeStrip) // one line, always horizontal
+		return ThemeSize{(464 * look.scale + 50) / 100, (68 * look.scale + 50) / 100};
 	ThemeSize s = look.layout == "vertical" ? (vinyl ? ThemeSize{312, 408} : ThemeSize{256, 336})
 						 : (vinyl ? ThemeSize{600, 200} : ThemeSize{500, 140});
 	if (look.layout == "vertical" && look.time != "off")
@@ -112,10 +118,14 @@ std::string widget_url(const Look &look)
 	std::string base = runtime_base_url();
 	if (!base.empty()) {
 		std::string url = base + "/widget?theme=" + look.theme;
-		if (look.layout != "horizontal")
+		if (look.layout != "horizontal" && look.theme != kThemeStrip)
 			url += "&layout=" + look.layout;
+		if (look.outline)
+			url += "&outline=1";
 		if (look.bg != "dark")
 			url += "&bg=" + look.bg;
+		if (look.bg_alpha > 0)
+			url += "&bgAlpha=" + std::to_string(look.bg_alpha);
 		if (look.font != "system")
 			url += "&font=" + look.font;
 		if (!look.accent.empty())
@@ -149,7 +159,20 @@ struct Card {
 	std::string position = "manual"; // автовыравнивание в сцене: manual или top_left…bottom_right
 	int margin = 40;                 // отступ от края сцены, px
 	float align_timer = 0.0f; // адрес агента, с которым открыта карточка
+	std::string simple_card_msg; // result of "Create a simple card", shown in the properties
+	// "Apply port" restarts the agent about 2 s later: until its address changes, the properties say "Switching…",
+	// then card_tick asks OBS to rebuild them so "Now listening on" and the API links show the new port.
+	bool port_pending = false;
+	std::string port_pending_from;
+	float port_pending_time = 0.0f;
 };
+
+// The card is a page in OBS's Browser source (obs-browser). Some OBS copies lack it: files removed, a broken
+// install, a build without it. The type is registered by the time sources are created and properties are shown.
+bool browser_available()
+{
+	return obs_source_get_display_name("browser_source") != nullptr;
+}
 
 void apply_browser_settings(Card *card)
 {
@@ -184,7 +207,9 @@ void card_update(void *data, obs_data_t *settings)
 	Look &look = card->look;
 	look.theme = str("theme", kThemeCompact);
 	look.layout = str("layout", "horizontal");
+	look.outline = obs_data_get_bool(settings, "card_outline");
 	look.bg = str("background", "dark");
+	look.bg_alpha = std::clamp((int)obs_data_get_int(settings, "bg_transparency"), 0, 100);
 	look.font = str("font", "system");
 	look.accent = obs_data_get_bool(settings, "accent_custom") ? color_hex(obs_data_get_int(settings, "accent"))
 								   : std::string();
@@ -239,15 +264,27 @@ void card_update(void *data, obs_data_t *settings)
 	if (obs_data_get_bool(settings, "text_files"))
 		opts.output_dir = obs_data_get_string(settings, "text_files_dir");
 	runtime_set_options(opts);
+	// "Local port" is applied only by its "Apply" button (local_port_apply_clicked): OBS calls update on every
+	// keystroke, and applying "4", "45", "450" would restart the agent on each of them.
 }
 
 void *card_create(obs_data_t *settings, obs_source_t *source)
 {
 	auto *card = new Card();
 	card->self = source;
-	card->browser = obs_source_create_private("browser_source", "trackspin-browser", nullptr);
-	if (!card->browser)
+	// Without obs-browser, obs_source_create_private returns a placeholder source for the missing type rather
+	// than NULL, so check the registered type itself.
+	if (browser_available())
+		card->browser = obs_source_create_private("browser_source", "trackspin-browser", nullptr);
+	if (!card->browser) {
 		obs_log(LOG_WARNING, "browser_source is not available: the card cannot be displayed");
+		runtime_notice_no_browser();
+	}
+	if (obs_data_get_int(settings, "local_port") != runtime_manual_port())
+		obs_data_set_int(settings, "local_port", runtime_manual_port());
+	// Older versions kept the properties' status text in the settings; it would now hide the live status.
+	obs_data_erase(settings, "status_now");
+	obs_data_erase(settings, "status_sources");
 	card_update(card, settings);
 	return card;
 }
@@ -265,15 +302,14 @@ void card_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "theme", kThemeCompact);
 	obs_data_set_default_string(settings, "layout", "horizontal");
 	obs_data_set_default_string(settings, "background", "dark");
+	obs_data_set_default_int(settings, "bg_transparency", 0);
 	obs_data_set_default_string(settings, "font", "system");
 	obs_data_set_default_bool(settings, "accent_custom", false);
 	obs_data_set_default_int(settings, "accent", 0xff2b4ef0); // коралловый #F04E2B
 	obs_data_set_default_string(settings, "time_format", "off");
 	obs_data_set_default_bool(settings, "text_files", false);
-	if (char *dir = obs_module_config_path("now-playing")) {
-		obs_data_set_default_string(settings, "text_files_dir", dir);
-		bfree(dir);
-	}
+	if (const std::string dir = runtime_config_path("now-playing"); !dir.empty())
+		obs_data_set_default_string(settings, "text_files_dir", dir.c_str());
 	obs_data_set_default_string(settings, "show_mode", "always");
 	obs_data_set_default_int(settings, "show_seconds", 10);
 	obs_data_set_default_string(settings, "position", "manual");
@@ -292,8 +328,10 @@ void card_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, "svc_youtube", false);
 	obs_data_set_default_bool(settings, "other_players", true);
 	obs_data_set_default_bool(settings, "video_players", false);
-	obs_data_set_default_bool(settings, "browser_smtc", true);
+	obs_data_set_default_bool(settings, "browser_smtc", false);
 	obs_data_set_default_bool(settings, "demo", false);
+	obs_data_set_default_bool(settings, "check_updates", true);
+	obs_data_set_default_int(settings, "local_port", 0);
 }
 
 const char *service_name(const char *s)
@@ -333,16 +371,46 @@ const char *browser_name(const char *app)
 	return app;
 }
 
+std::string html_escape(const std::string &s)
+{
+	std::string out;
+	for (char c : s) {
+		if (c == '<')
+			out += "&lt;";
+		else if (c == '>')
+			out += "&gt;";
+		else if (c == '&')
+			out += "&amp;";
+		else
+			out += c;
+	}
+	return out;
+}
+
+// Track text from players can be Hebrew or Arabic. Isolated (FSI…PDI) after an LRM, it can't turn the whole
+// label right-to-left: "Playing", the times in the history and the separators stay in place.
+std::string bidi_isolate(const std::string &text)
+{
+	return "\xE2\x80\x8E\xE2\x81\xA8" + text + "\xE2\x81\xA9";
+}
+
 // Состояние для окна свойств: что показывает карточка и какие плееры подключены (спрашиваем у агента).
 struct Status {
 	enum Level { Ok, Idle, Down } level = Ok;
 	std::string now;
 	std::string sources;
+	std::string update; // website build: a newer version on trackspin.app
 };
+
+std::string replace_all(std::string text, const std::string &key, const std::string &value);
 
 Status read_status()
 {
 	Status st;
+	if (!browser_available()) {
+		st.level = Status::Down;
+		st.now = obs_module_text("Status.NoBrowser");
+	}
 	std::string health = runtime_get("/api/health");
 	if (health.empty()) {
 		st.level = Status::Down;
@@ -351,21 +419,29 @@ Status read_status()
 		return st;
 	}
 	obs_data_t *np = obs_data_create_from_json(runtime_get("/api/now-playing").c_str());
-	if (np && obs_data_get_bool(np, "active")) {
-		st.now = std::string(obs_data_get_string(np, "artist")) + " — " + obs_data_get_string(np, "title") +
-			 " · " + source_name(np);
-	} else {
+	// Without the Browser source keep that text; the player list below still helps.
+	const bool no_browser = st.level == Status::Down;
+	if (!no_browser && np && obs_data_get_bool(np, "active")) {
+		st.now = bidi_isolate(obs_data_get_string(np, "artist")) + " — " +
+			 bidi_isolate(obs_data_get_string(np, "title")) + " · " + source_name(np);
+	} else if (!no_browser) {
 		st.level = Status::Idle;
 		st.now = obs_module_text("Status.Nothing");
 	}
 	obs_data_release(np);
 
 	obs_data_t *h = obs_data_create_from_json(health.c_str());
+	if (h)
+		st.update = obs_data_get_string(h, "updateAvailable");
 	if (st.level == Status::Idle && h) {
 		if (obs_data_t *hid = obs_data_get_obj(h, "hidden")) {
-			st.now = std::string(obs_module_text("Status.Hidden")) + ": " + obs_data_get_string(hid, "artist") +
-				 " — " + obs_data_get_string(hid, "title");
+			st.now = std::string(obs_module_text("Status.Hidden")) + ": " +
+				 bidi_isolate(obs_data_get_string(hid, "artist")) + " — " +
+				 bidi_isolate(obs_data_get_string(hid, "title"));
 			obs_data_release(hid);
+		} else if (const char *fb = obs_data_get_string(h, "filteredBrowser"); fb && *fb) {
+			// Only the browser's name: without the extension its track can be any tab title.
+			st.now = replace_all(obs_module_text("Status.BrowserFiltered"), "%1", browser_name(fb));
 		}
 	}
 	obs_data_array_t *arr = h ? obs_data_get_array(h, "sources") : nullptr;
@@ -389,74 +465,282 @@ Status read_status()
 	}
 	obs_data_array_release(arr);
 	obs_data_release(h);
+	// A browser with the extension also shows up as a media session ("without extension"): name it once.
+	for (const char *b : {"Chrome", "Edge", "Firefox", "Opera", "Yandex Browser", "Brave", "Vivaldi"}) {
+		const std::string with = std::string(b) + " (" + obs_module_text("Status.Extension") + ")";
+		const std::string without = std::string(b) + " (" + obs_module_text("Status.NoExtension") + ")";
+		size_t pos;
+		if (list.find(with) != std::string::npos && (pos = list.find(without)) != std::string::npos) {
+			const bool first = pos == 0;
+			list.erase(first ? pos : pos - 2, without.size() + 2);
+			if (first && list.compare(0, 2, ", ") == 0)
+				list.erase(0, 2);
+		}
+	}
 	st.sources = list.empty() ? obs_module_text("Status.None") : list;
 	return st;
 }
 
-// Текст статуса живёт в settings источника: у OBS_TEXT_INFO подпись слева видна, только когда значение непустое.
-// card_update эти ключи не читает.
-void put_status(Card *card, obs_properties_t *props)
+// Status text goes into the long description, not the source settings: OBS shows an info property's long
+// description when its value is empty, keeping the caption on the left. Writing it into settings made OBS ask
+// "unsaved changes?" on Cancel even when nothing was changed.
+void put_status(obs_properties_t *props)
 {
+	if (!props)
+		return;
 	Status st = read_status();
-	obs_data_t *s = obs_source_get_settings(card->self);
-	obs_data_set_string(s, "status_now", st.now.c_str());
-	obs_data_set_string(s, "status_sources", st.sources.c_str());
-	obs_data_release(s);
+	// QLabel uses Qt::AutoText: a title like «<a href=…>» would become markup, so escape and wrap in <span>.
+	// The demo track is an example, not music that plays: say so
+	const bool demo = st.sources == obs_module_text("Status.Demo");
+	const std::string now = "<span>" + (demo ? std::string(obs_module_text("Status.DemoNow")) + " " : std::string()) +
+				html_escape(st.now) + "</span>";
+	const std::string sources = "<span>" + html_escape(st.sources) + "</span>";
 	enum obs_text_info_type type = st.level == Status::Down   ? OBS_TEXT_INFO_ERROR
 				       : st.level == Status::Idle ? OBS_TEXT_INFO_WARNING
 								  : OBS_TEXT_INFO_NORMAL;
-	if (props) {
-		obs_property_text_set_info_type(obs_properties_get(props, "status_now"), type);
-		obs_property_text_set_info_type(obs_properties_get(props, "status_sources"),
-						st.level == Status::Down ? OBS_TEXT_INFO_ERROR : OBS_TEXT_INFO_NORMAL);
+	if (obs_property_t *p = obs_properties_get(props, "status_now")) {
+		obs_property_set_long_description(p, now.c_str());
+		obs_property_text_set_info_type(p, type);
 	}
+	if (obs_property_t *p = obs_properties_get(props, "status_sources")) {
+		obs_property_set_long_description(p, sources.c_str());
+		obs_property_text_set_info_type(p, st.level == Status::Down ? OBS_TEXT_INFO_ERROR : OBS_TEXT_INFO_NORMAL);
+	}
+	if (obs_property_t *p = obs_properties_get(props, "update_notice")) {
+		// The agent accepts only a plain version ("0.2.3"); escape anyway, it goes into rich text.
+		const std::string html = st.update.empty()
+						 ? std::string()
+						 : replace_all(obs_module_text("Update.Available"), "%1", html_escape(st.update)) +
+							   " <a href='" + obs_module_text("Link.DownloadUrl") + "'>" +
+							   obs_module_text("Update.Download") + "</a>";
+		obs_property_set_long_description(p, html.c_str());
+		obs_property_set_visible(p, !st.update.empty());
+	}
+}
+
+// ── Local port ───────────────────────────────────────────────────────────────────────────────────────────────
+std::string replace_all(std::string text, const std::string &key, const std::string &value)
+{
+	for (size_t pos = text.find(key); pos != std::string::npos; pos = text.find(key, pos + value.size()))
+		text.replace(pos, key.size(), value);
+	return text;
+}
+
+// What the user should know about the port, from the agent's status file: it moved to a fallback port (and why:
+// busy by which program, or reserved by Windows), or no port worked. Empty when 48210 (or the manual port) works.
+std::string port_notice(enum obs_text_info_type &type)
+{
+	const std::string json = runtime_port_status();
+	if (json.empty())
+		return {};
+	obs_data_t *d = obs_data_create_from_json(json.c_str());
+	if (!d)
+		return {};
+	std::string msg;
+	const bool ok = obs_data_get_bool(d, "ok");
+	const std::string port = std::to_string(obs_data_get_int(d, "port"));
+	if (!ok) {
+		type = OBS_TEXT_INFO_ERROR;
+		msg = replace_all(obs_module_text("Port.None"), "{list}", obs_data_get_string(d, "failedList"));
+	} else if (obs_data_get_bool(d, "fallback")) {
+		type = OBS_TEXT_INFO_WARNING;
+		obs_data_array_t *arr = obs_data_get_array(d, "attempts");
+		obs_data_t *first = arr && obs_data_array_count(arr) ? obs_data_array_item(arr, 0) : nullptr;
+		const std::string result = first ? obs_data_get_string(first, "result") : "";
+		if (result == "reserved") {
+			std::string range = first ? obs_data_get_string(first, "range") : "";
+			if (range.empty())
+				range = std::to_string(obs_data_get_int(first, "port"));
+			msg = replace_all(obs_module_text("Port.Reserved"), "{range}", range) + " " +
+			      replace_all(obs_module_text("Port.AddressChanged"), "{port}", port);
+		} else {
+			std::string text = obs_module_text("Port.Busy");
+			const long long pid = first ? obs_data_get_int(first, "pid") : 0;
+			std::string process = first ? obs_data_get_string(first, "process") : "";
+			if (process.empty())
+				process = obs_module_text("Port.UnknownProcess");
+			if (!pid)
+				text = replace_all(text, " (PID {pid})", "");
+			text = replace_all(text, "{wanted}", std::to_string(first ? obs_data_get_int(first, "port") : 48210));
+			text = replace_all(text, "{process}", process);
+			text = replace_all(text, "{pid}", std::to_string(pid));
+			msg = replace_all(text, "{port}", port);
+		}
+		obs_data_release(first);
+		obs_data_array_release(arr);
+		// The browser extension finds Trackspin only on the 15 standard ports; elsewhere (the port remembered
+		// when all of them were taken) the user has to enter it there.
+		const long long p = obs_data_get_int(d, "port");
+		const bool standard = (p >= 48210 && p <= 48214) || (p >= 42170 && p <= 42174) || (p >= 37210 && p <= 37214);
+		if (!standard)
+			msg += " " + replace_all(obs_module_text("Port.ExtensionHint"), "{port}", port);
+	}
+	obs_data_release(d);
+	return msg;
+}
+
+void refresh_port_info(obs_properties_t *props);
+
+// "Apply" next to "Local port": validate, switch the agent to the port (0 = automatic), update the warnings and
+// "Now listening on". Applying here rather than on every change lets the user type the number: a property rebuild
+// while typing takes the focus away from the field.
+bool local_port_apply_clicked(obs_properties_t *props, obs_property_t *, void *data)
+{
+	auto *card = static_cast<Card *>(data);
+	if (!card || !card->self)
+		return false;
+	obs_data_t *settings = obs_source_get_settings(card->self);
+	const long long v = obs_data_get_int(settings, "local_port");
+	const bool valid = v == 0 || (v >= 1024 && v <= 65535);
+	const bool switching = valid && v != runtime_manual_port();
+	if (switching) {
+		card->port_pending = true;
+		card->port_pending_from = runtime_base_url();
+		card->port_pending_time = 0.0f;
+		runtime_set_manual_port((int)v);
+	}
+	if (!valid)
+		obs_data_set_int(settings, "local_port", runtime_manual_port());
+	obs_data_release(settings);
+	if (obs_property_t *dyn = obs_properties_get(props, "local_port_dynamic"))
+		obs_property_set_visible(dyn, runtime_manual_port() >= 49152);
+	if (obs_property_t *bad = obs_properties_get(props, "local_port_invalid"))
+		obs_property_set_visible(bad, !valid);
+	refresh_port_info(props);
+	if (switching) {
+		if (obs_property_t *cur = obs_properties_get(props, "local_port_current")) {
+			const std::string text =
+				v == 0 ? std::string(obs_module_text("LocalPort.SwitchingAuto"))
+				       : replace_all(obs_module_text("LocalPort.Switching"), "%1", std::to_string(v));
+			obs_property_set_description(cur, text.c_str());
+			obs_property_set_visible(cur, true);
+		}
+	}
+	return true;
+}
+
+// "Show advanced settings": sources beyond the music services, the port, the API. Opens by itself when the port
+// has a problem (the notice in "Status" points there).
+bool advanced_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	enum obs_text_info_type type = OBS_TEXT_INFO_NORMAL;
+	const bool port_problem = !port_notice(type).empty();
+	const bool on = obs_data_get_bool(settings, "show_advanced") || port_problem;
+	for (const char *g : {"grp_other", "grp_advanced"})
+		if (obs_property_t *p = obs_properties_get(props, g))
+			obs_property_set_visible(p, on);
+	return true;
+}
+
+// "Check for updates" is a global plugin setting; the source settings only carry a copy (see sync_local_port).
+bool check_updates_changed(obs_properties_t *, obs_property_t *, obs_data_t *settings)
+{
+	runtime_set_check_updates(obs_data_get_bool(settings, "check_updates"));
+	return false;
+}
+
+void add_advanced_group(obs_properties_t *props, Card *card)
+{
+	obs_properties_t *adv = obs_properties_create();
+	obs_property_t *port = obs_properties_add_int(adv, "local_port", obs_module_text("LocalPort"), 0, 65535, 1);
+	obs_property_set_long_description(port, obs_module_text("LocalPort.Hint"));
+	obs_properties_add_button2(adv, "local_port_apply", obs_module_text("LocalPort.Apply"), local_port_apply_clicked,
+				   card);
+	obs_property_t *dyn =
+		obs_properties_add_text(adv, "local_port_dynamic", obs_module_text("LocalPort.Dynamic"), OBS_TEXT_INFO);
+	obs_property_text_set_info_type(dyn, OBS_TEXT_INFO_WARNING);
+	obs_property_text_set_info_word_wrap(dyn, true);
+	obs_property_set_visible(dyn, runtime_manual_port() >= 49152);
+	obs_property_t *bad =
+		obs_properties_add_text(adv, "local_port_invalid", obs_module_text("LocalPort.Invalid"), OBS_TEXT_INFO);
+	obs_property_text_set_info_type(bad, OBS_TEXT_INFO_WARNING);
+	obs_property_text_set_info_word_wrap(bad, true);
+	obs_property_set_visible(bad, false);
+	obs_properties_add_text(adv, "local_port_current", "", OBS_TEXT_INFO); // refresh_port_info fills it
+	if (!runtime_is_store()) { // the Microsoft Store updates its build itself
+		obs_property_t *upd = obs_properties_add_bool(adv, "check_updates", obs_module_text("CheckUpdates"));
+		obs_property_set_long_description(upd, obs_module_text("CheckUpdates.Description"));
+		obs_property_set_modified_callback(upd, check_updates_changed);
+	}
+	obs_property_text_set_info_word_wrap(obs_properties_add_text(adv, "api_info", "", OBS_TEXT_INFO), true);
+	obs_properties_add_group(props, "grp_advanced", obs_module_text("Group.Advanced"), OBS_GROUP_NORMAL, adv);
+}
+
+// The source settings carry a copy of the global "Local port": refreshed from the plugin setting whenever the
+// source is created or its properties open, so a stale copy in another source never overrides it.
+void sync_local_port(Card *card)
+{
+	obs_data_t *s = obs_source_get_settings(card->self);
+	if (obs_data_get_int(s, "local_port") != runtime_manual_port())
+		obs_data_set_int(s, "local_port", runtime_manual_port());
+	if (obs_data_get_bool(s, "check_updates") != runtime_check_updates())
+		obs_data_set_bool(s, "check_updates", runtime_check_updates());
+	obs_data_release(s);
+}
+
+// Everything that depends on the agent's current port: the port notice, "Now listening on" and the API links.
+// Called when the properties open and on "Refresh" (after the port changes the agent restarts on its own).
+void refresh_port_info(obs_properties_t *props)
+{
+	if (obs_property_t *n = obs_properties_get(props, "port_notice")) {
+		enum obs_text_info_type type = OBS_TEXT_INFO_WARNING;
+		const std::string notice = port_notice(type);
+		obs_property_set_description(n, ("<span>" + html_escape(notice) + "</span>").c_str());
+		obs_property_text_set_info_type(n, type);
+		obs_property_set_visible(n, !notice.empty());
+	}
+	const std::string base = runtime_base_url();
+	if (obs_property_t *cur = obs_properties_get(props, "local_port_current")) {
+		const std::string text =
+			base.empty() ? std::string()
+				     : replace_all(obs_module_text(runtime_manual_port() == 0 ? "LocalPort.CurrentAuto"
+											   : "LocalPort.Current"),
+						   "%1", base.substr(std::string("http://").size()));
+		obs_property_set_description(cur, text.c_str());
+		obs_property_set_visible(cur, !base.empty());
+	}
+	if (obs_property_t *api = obs_properties_get(props, "api_info")) {
+		const std::string text = base.empty() ? std::string()
+						      : std::string(obs_module_text("Api.Info")) + "<br>" + base +
+								"/api/now-playing &nbsp;·&nbsp; " + base + "/events";
+		obs_property_set_description(api, text.c_str());
+		obs_property_set_visible(api, !base.empty());
+	}
+}
+
+
+// Recent tracks open in the browser (a page of the agent) instead of growing the properties window.
+bool history_open_clicked(obs_properties_t *, obs_property_t *, void *)
+{
+	const std::string base = runtime_base_url();
+	if (base.empty())
+		return false;
+	const char *l = obs_get_locale();
+	const std::string url = base + "/history?lang=" + (l && strncmp(l, "ru", 2) == 0 ? "ru" : "en");
+#ifdef _WIN32
+	ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#endif
+	return false;
+}
+
+// "Strip" is one line: no layout choice there.
+bool theme_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	const bool strip = strcmp(obs_data_get_string(settings, "theme"), kThemeStrip) == 0;
+	if (obs_property_t *p = obs_properties_get(props, "layout"))
+		obs_property_set_visible(p, !strip);
+	return true;
 }
 
 bool status_refresh_clicked(obs_properties_t *props, obs_property_t *, void *data)
 {
-	put_status(static_cast<Card *>(data), props);
+	(void)data;
+	put_status(props);
+	refresh_port_info(props);
 	return true;
 }
 
 // Последние 10 треков: «21:04  Исполнитель — Название». Пусто, если агент не отвечает или истории нет.
-std::string html_escape(const std::string &s)
-{
-	std::string out;
-	for (char c : s) {
-		if (c == '<')
-			out += "&lt;";
-		else if (c == '>')
-			out += "&gt;";
-		else if (c == '&')
-			out += "&amp;";
-		else
-			out += c;
-	}
-	return out;
-}
-
-std::string history_html()
-{
-	std::string body = runtime_get("/api/history");
-	if (body.empty() || body == "[]")
-		return {};
-	obs_data_t *root = obs_data_create_from_json(("{\"items\":" + body + "}").c_str());
-	obs_data_array_t *arr = root ? obs_data_get_array(root, "items") : nullptr;
-	std::string html;
-	for (size_t i = 0, n = arr ? std::min<size_t>(obs_data_array_count(arr), 10) : 0; i < n; ++i) {
-		obs_data_t *it = obs_data_array_item(arr, i);
-		time_t t = (time_t)(obs_data_get_int(it, "startedAt") / 1000);
-		char hhmm[8] = "";
-		if (struct tm *lt = localtime(&t))
-			strftime(hhmm, sizeof(hhmm), "%H:%M", lt);
-		html += std::string(i ? "<br>" : "") + "<span style='color:#8a8f9c'>" + hhmm + "</span>&nbsp;&nbsp;" +
-			html_escape(obs_data_get_string(it, "artist")) + " — " + html_escape(obs_data_get_string(it, "title"));
-		obs_data_release(it);
-	}
-	obs_data_array_release(arr);
-	obs_data_release(root);
-	return html;
-}
 
 // Шапка: логотип, имя, версия и ссылки (QLabel понимает простой HTML).
 std::string about_html()
@@ -528,6 +812,243 @@ bool behavior_changed(obs_properties_t *props, obs_property_t *, obs_data_t *set
 	return true;
 }
 
+#ifdef _WIN32
+// ── Simple card from standard sources, for an OBS without the Browser source ──────────────────────────────────
+// An Image source with cover.jpg and two Text (GDI+) sources with title.txt and artist.txt from the track files the
+// agent already writes (TextFiles). Every source is marked in its private settings, so a second click finds the
+// group instead of adding another one, and the parts are reused (as references) in other scenes.
+
+constexpr const char *kSimpleMark = "trackspin_simple_card"; // value: "group", "cover", "title", "artist"
+
+std::string fill(std::string text, std::initializer_list<std::string> args)
+{
+	int n = 1;
+	for (const auto &a : args) {
+		const std::string key = "%" + std::to_string(n++);
+		size_t pos = text.find(key);
+		if (pos != std::string::npos)
+			text.replace(pos, key.size(), a);
+	}
+	return text;
+}
+
+std::string simple_mark(obs_source_t *src)
+{
+	obs_data_t *ps = obs_source_get_private_settings(src);
+	std::string v = ps ? obs_data_get_string(ps, kSimpleMark) : "";
+	obs_data_release(ps);
+	return v;
+}
+
+void set_simple_mark(obs_source_t *src, const char *part)
+{
+	obs_data_t *ps = obs_source_get_private_settings(src);
+	if (ps)
+		obs_data_set_string(ps, kSimpleMark, part);
+	obs_data_release(ps);
+}
+
+// Our group in this scene, or nullptr (not addref'd: valid while the scene is held).
+obs_sceneitem_t *find_simple_group(obs_scene_t *scene)
+{
+	struct Ctx {
+		obs_sceneitem_t *found = nullptr;
+	} ctx;
+	obs_scene_enum_items(
+		scene,
+		[](obs_scene_t *, obs_sceneitem_t *item, void *param) {
+			auto *c = static_cast<Ctx *>(param);
+			if (obs_sceneitem_is_group(item) && simple_mark(obs_sceneitem_get_source(item)) == "group") {
+				c->found = item;
+				return false;
+			}
+			return true;
+		},
+		&ctx);
+	return ctx.found;
+}
+
+// An existing part with this mark anywhere in OBS (addref'd), or nullptr.
+obs_source_t *find_simple_part(const char *part)
+{
+	struct Ctx {
+		const char *part;
+		obs_source_t *found = nullptr;
+	} ctx{part};
+	obs_enum_sources(
+		[](void *param, obs_source_t *src) {
+			auto *c = static_cast<Ctx *>(param);
+			if (simple_mark(src) == c->part) {
+				c->found = obs_source_get_ref(src);
+				return false;
+			}
+			return true;
+		},
+		&ctx);
+	return ctx.found;
+}
+
+// OBS source names are unique: "Name", then "Name 2", "Name 3"…
+std::string unique_name(const std::string &base)
+{
+	std::string name = base;
+	for (int i = 2; i < 100; ++i) {
+		obs_source_t *other = obs_get_source_by_name(name.c_str());
+		if (!other)
+			return name;
+		obs_source_release(other);
+		name = base + " " + std::to_string(i);
+	}
+	return name;
+}
+
+obs_data_t *text_settings(const std::string &file, int size, bool bold, long long color)
+{
+	obs_data_t *s = obs_data_create();
+	obs_data_set_bool(s, "read_from_file", true);
+	obs_data_set_string(s, "file", file.c_str());
+	obs_data_set_int(s, "color", color);
+	obs_data_t *font = obs_data_create();
+	obs_data_set_string(font, "face", "Segoe UI");
+	obs_data_set_int(font, "size", size);
+	obs_data_set_string(font, "style", bold ? "Bold" : "Regular");
+	obs_data_set_int(font, "flags", bold ? 1 : 0); // OBS_FONT_BOLD
+	obs_data_set_obj(s, "font", font);
+	obs_data_release(font);
+	return s;
+}
+
+// Returns the part (addref'd): the existing one, or a new source.
+obs_source_t *simple_part(const char *part, const char *type, const char *name_key, obs_data_t *settings)
+{
+	if (obs_source_t *src = find_simple_part(part))
+		return src;
+	const char *id = obs_get_latest_input_type_id(type);
+	if (!id)
+		return nullptr;
+	obs_source_t *src = obs_source_create(id, unique_name(obs_module_text(name_key)).c_str(), settings, nullptr);
+	if (src)
+		set_simple_mark(src, part);
+	return src;
+}
+
+bool create_simple_card_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+	auto *card = static_cast<Card *>(data);
+	if (!card)
+		return false;
+	obs_source_t *scene_src = obs_frontend_get_current_scene();
+	obs_scene_t *scene = obs_scene_from_source(scene_src);
+	if (!scene) {
+		obs_source_release(scene_src);
+		return false;
+	}
+	const std::string scene_name = obs_source_get_name(scene_src);
+
+	// Track files: turn them on in this source if they're off (default folder plugin_config\trackspin\now-playing).
+	// Also on a second click: the simple card reads these files.
+	obs_data_t *settings = obs_source_get_settings(card->self);
+	std::string dir = obs_data_get_string(settings, "text_files_dir");
+	if (dir.empty()) {
+		dir = runtime_config_path("now-playing");
+		obs_data_set_string(settings, "text_files_dir", dir.c_str());
+	}
+	if (char *abs = os_get_abs_path_ptr(dir.c_str())) { // portable OBS: the config path is relative
+		dir = abs;
+		bfree(abs);
+	}
+	while (!dir.empty() && (dir.back() == '/' || dir.back() == '\\'))
+		dir.pop_back();
+	obs_data_set_string(settings, "text_files_dir", dir.c_str());
+	obs_data_set_bool(settings, "text_files", true);
+	obs_source_update(card->self, settings);
+	obs_data_release(settings);
+	os_mkdirs(dir.c_str());
+
+	if (obs_sceneitem_t *group = find_simple_group(scene)) { // a second click: nothing to add
+		card->simple_card_msg =
+			fill(obs_module_text("NoBrowser.Exists"),
+			     {scene_name, obs_source_get_name(obs_sceneitem_get_source(group))});
+		obs_source_release(scene_src);
+		return true;
+	}
+
+	obs_data_t *cover_s = obs_data_create();
+	obs_data_set_string(cover_s, "file", (dir + "/cover.jpg").c_str());
+	obs_data_set_bool(cover_s, "unload", false);
+	obs_data_t *title_s = text_settings(dir + "/title.txt", 44, true, 0xFFFFFFFF);
+	obs_data_t *artist_s = text_settings(dir + "/artist.txt", 32, false, 0xFFD0D0D0);
+	obs_source_t *parts[3] = {simple_part("cover", "image_source", "SimpleCard.Cover", cover_s),
+				  simple_part("title", "text_gdiplus", "SimpleCard.Title", title_s),
+				  simple_part("artist", "text_gdiplus", "SimpleCard.Artist", artist_s)};
+	obs_data_release(cover_s);
+	obs_data_release(title_s);
+	obs_data_release(artist_s);
+
+	if (parts[0] && parts[1] && parts[2]) {
+		obs_sceneitem_t *items[3] = {};
+		const float xy[3][2] = {{0.0f, 0.0f}, {136.0f, 18.0f}, {136.0f, 74.0f}};
+		for (int i = 0; i < 3; ++i) {
+			items[i] = obs_scene_add(scene, parts[i]);
+			vec2 pos;
+			vec2_set(&pos, xy[i][0], xy[i][1]);
+			if (items[i])
+				obs_sceneitem_set_pos(items[i], &pos);
+		}
+		if (items[0]) { // the cover fits a 120×120 box whatever its size
+			vec2 box;
+			vec2_set(&box, 120.0f, 120.0f);
+			obs_sceneitem_set_bounds_type(items[0], OBS_BOUNDS_SCALE_INNER);
+			obs_sceneitem_set_bounds(items[0], &box);
+		}
+		const std::string name = unique_name(obs_module_text("SimpleCard.Group"));
+		obs_sceneitem_t *group = items[0] && items[1] && items[2]
+						 ? obs_scene_insert_group2(scene, name.c_str(), items, 3, true)
+						 : nullptr;
+		if (group) {
+			set_simple_mark(obs_sceneitem_get_source(group), "group");
+			obs_video_info ovi = {};
+			if (obs_get_video_info(&ovi)) { // bottom left, 40 px from the edges
+				vec2 at;
+				vec2_set(&at, 40.0f, (float)ovi.base_height - 160.0f);
+				obs_sceneitem_set_pos(group, &at);
+			}
+			card->simple_card_msg = fill(obs_module_text("NoBrowser.Created"), {name, scene_name, dir});
+			obs_log(LOG_INFO, "simple card added to the current scene");
+		} else {
+			card->simple_card_msg = obs_module_text("NoBrowser.Failed");
+		}
+	} else {
+		card->simple_card_msg = obs_module_text("NoBrowser.Failed");
+		obs_log(LOG_WARNING, "simple card: Text (GDI+) or Image source is not available");
+	}
+	for (obs_source_t *p : parts)
+		obs_source_release(p);
+	obs_source_release(scene_src);
+	return true;
+}
+
+// Top of the properties when OBS has no Browser source: why the card is empty, how to get it back, and the simple
+// card as a fallback.
+void add_no_browser_group(obs_properties_t *props, Card *card)
+{
+	obs_properties_t *g = obs_properties_create();
+	obs_property_t *why = obs_properties_add_text(g, "nobrowser_text", obs_module_text("NoBrowser.Text"), OBS_TEXT_INFO);
+	obs_property_text_set_info_type(why, OBS_TEXT_INFO_WARNING);
+	obs_property_text_set_info_word_wrap(why, true);
+	obs_property_text_set_info_word_wrap(
+		obs_properties_add_text(g, "nobrowser_simple", obs_module_text("NoBrowser.Simple"), OBS_TEXT_INFO), true);
+	obs_properties_add_button2(g, "nobrowser_create", obs_module_text("NoBrowser.Create"), create_simple_card_clicked,
+				   card);
+	if (card && !card->simple_card_msg.empty()) {
+		const std::string msg = "<span>" + html_escape(card->simple_card_msg) + "</span>";
+		obs_property_text_set_info_word_wrap(
+			obs_properties_add_text(g, "nobrowser_result", msg.c_str(), OBS_TEXT_INFO), true);
+	}
+	obs_properties_add_group(props, "grp_nobrowser", obs_module_text("Group.NoBrowser"), OBS_GROUP_NORMAL, g);
+}
+#endif
+
 obs_properties_t *card_properties(void *data)
 {
 	auto *card = static_cast<Card *>(data);
@@ -535,8 +1056,18 @@ obs_properties_t *card_properties(void *data)
 
 	obs_property_t *about = obs_properties_add_text(props, "about", about_html().c_str(), OBS_TEXT_INFO);
 	obs_property_text_set_info_word_wrap(about, false);
+	obs_property_t *upd = obs_properties_add_text(props, "update_notice", "", OBS_TEXT_INFO); // put_status fills it
+	obs_property_text_set_info_word_wrap(upd, true);
+	obs_property_set_visible(upd, false);
+#ifdef _WIN32
+	if (!browser_available())
+		add_no_browser_group(props, card);
+#endif
 
+	if (card)
+		sync_local_port(card);
 	obs_properties_t *status = obs_properties_create();
+	obs_property_text_set_info_word_wrap(obs_properties_add_text(status, "port_notice", "", OBS_TEXT_INFO), true);
 	obs_property_text_set_info_word_wrap(
 		obs_properties_add_text(status, "status_now", obs_module_text("Status.Now"), OBS_TEXT_INFO), true);
 	obs_property_text_set_info_word_wrap(
@@ -544,59 +1075,27 @@ obs_properties_t *card_properties(void *data)
 		true);
 	obs_properties_add_button2(status, "status_refresh", obs_module_text("Status.Refresh"), status_refresh_clicked,
 				   card);
+	obs_properties_add_button2(status, "history_open", obs_module_text("History.Open"), history_open_clicked, card);
+	obs_property_t *demo = obs_properties_add_bool(status, "demo", obs_module_text("Demo"));
+	obs_property_set_long_description(demo, obs_module_text("Demo.Description"));
 	obs_properties_add_group(props, "grp_status", obs_module_text("Group.Status"), OBS_GROUP_NORMAL, status);
 
-	std::string history = history_html();
-	if (!history.empty()) {
-		obs_properties_t *hist = obs_properties_create();
-		obs_property_text_set_info_word_wrap(
-			obs_properties_add_text(hist, "history_info", history.c_str(), OBS_TEXT_INFO), true);
-		obs_properties_add_group(props, "grp_history", obs_module_text("Group.History"), OBS_GROUP_NORMAL, hist);
-	}
-	if (card)
-		put_status(card, props);
+	put_status(props);
 
 	obs_properties_t *look = obs_properties_create();
-	add_list(look, "theme", "Theme", {{"Theme.Compact", kThemeCompact}, {"Theme.Vinyl", kThemeVinyl}});
+	add_list(look, "theme", "Theme",
+		 {{"Theme.Compact", kThemeCompact}, {"Theme.Vinyl", kThemeVinyl}, {"Theme.Strip", kThemeStrip}});
+	obs_property_set_modified_callback(obs_properties_get(look, "theme"), theme_changed);
 	add_list(look, "layout", "Layout", {{"Layout.Horizontal", "horizontal"}, {"Layout.Vertical", "vertical"}});
 	add_list(look, "background", "Background",
 		 {{"Background.Dark", "dark"}, {"Background.Light", "light"}, {"Background.Cover", "cover"}});
+	obs_property_int_set_suffix(
+		obs_properties_add_int_slider(look, "bg_transparency", obs_module_text("BgTransparency"), 0, 100, 5), "%");
 	add_list(look, "font", "Font",
 		 {{"Font.System", "system"}, {"Font.Onest", "onest"}, {"Font.Unbounded", "unbounded"}});
-	obs_properties_add_group(props, "grp_look", obs_module_text("Group.Look"), OBS_GROUP_NORMAL, look);
-
-	obs_properties_t *time = obs_properties_create();
-	obs_property_t *bar = obs_properties_add_bool(time, "show_progress", obs_module_text("ShowProgress"));
-	obs_property_set_modified_callback(bar, bar_options_changed);
-	add_list(time, "time_format", "TimeFormat",
-		 {{"TimeFormat.Off", "off"},
-		  {"TimeFormat.Elapsed", "elapsed"},
-		  {"TimeFormat.Remaining", "remaining"},
-		  {"TimeFormat.ElapsedTotal", "elapsed_total"},
-		  {"TimeFormat.ElapsedRemaining", "elapsed_remaining"}});
-	obs_property_t *ac = obs_properties_add_bool(time, "accent_custom", obs_module_text("AccentCustom"));
-	obs_property_set_modified_callback(ac, bar_options_changed);
-	obs_properties_add_color(time, "accent", obs_module_text("Accent"));
-	obs_properties_add_group(props, "grp_time", obs_module_text("Group.Time"), OBS_GROUP_NORMAL, time);
-
-	obs_properties_t *behavior = obs_properties_create();
-	obs_property_t *pause = obs_properties_add_list(behavior, "pause_mode", obs_module_text("PauseMode"),
-							OBS_COMBO_TYPE_RADIO, OBS_COMBO_FORMAT_STRING);
-	obs_property_list_add_string(pause, obs_module_text("PauseMode.Dim"), "dim");
-	obs_property_list_add_string(pause, obs_module_text("PauseMode.Hide"), "hide");
-	obs_property_t *show = add_list(behavior, "show_mode", "ShowMode",
-					{{"ShowMode.Always", "always"}, {"ShowMode.Track", "track"}});
-	obs_property_set_modified_callback(show, behavior_changed);
-	obs_property_t *secs =
-		obs_properties_add_int(behavior, "show_seconds", obs_module_text("ShowSeconds"), 3, 120, 1);
-	obs_property_int_set_suffix(secs, obs_module_text("Unit.Seconds"));
-	obs_property_t *bl =
-		obs_properties_add_text(behavior, "blocklist_text", obs_module_text("Blocklist"), OBS_TEXT_MULTILINE);
-	obs_property_set_long_description(bl, obs_module_text("Blocklist.Description"));
-	std::string bl_help = std::string("<a href='") + obs_module_text("Link.HelpUrl") + "#blocklist'>" +
-			      obs_module_text("Blocklist.Help") + "</a>";
-	obs_properties_add_text(behavior, "blocklist_help", bl_help.c_str(), OBS_TEXT_INFO);
-	obs_property_t *pos = add_list(behavior, "position", "Position",
+	obs_property_t *ol = obs_properties_add_bool(look, "card_outline", obs_module_text("Outline"));
+	obs_property_set_long_description(ol, obs_module_text("Outline.Description"));
+	obs_property_t *pos = add_list(look, "position", "Position",
 				       {{"Position.Manual", "manual"},
 					{"Position.TopLeft", "top_left"},
 					{"Position.TopCenter", "top_center"},
@@ -610,11 +1109,43 @@ obs_properties_t *card_properties(void *data)
 	obs_property_set_long_description(pos, obs_module_text("Position.Description"));
 	obs_property_set_modified_callback(pos, behavior_changed);
 	obs_property_t *margin =
-		obs_properties_add_int(behavior, "position_margin", obs_module_text("PositionMargin"), 0, 400, 4);
+		obs_properties_add_int(look, "position_margin", obs_module_text("PositionMargin"), 0, 400, 4);
 	obs_property_int_set_suffix(margin, " px");
+	obs_properties_add_group(props, "grp_look", obs_module_text("Group.Look"), OBS_GROUP_NORMAL, look);
+
+	obs_properties_t *time = obs_properties_create();
+	obs_property_t *bar = obs_properties_add_bool(time, "show_progress", obs_module_text("ShowProgress"));
+	obs_property_set_modified_callback(bar, bar_options_changed);
+	obs_property_t *ac = obs_properties_add_bool(time, "accent_custom", obs_module_text("AccentCustom"));
+	obs_property_set_modified_callback(ac, bar_options_changed);
+	obs_properties_add_color(time, "accent", obs_module_text("Accent"));
+	add_list(time, "time_format", "TimeFormat",
+		 {{"TimeFormat.Off", "off"},
+		  {"TimeFormat.Elapsed", "elapsed"},
+		  {"TimeFormat.Remaining", "remaining"},
+		  {"TimeFormat.ElapsedTotal", "elapsed_total"},
+		  {"TimeFormat.ElapsedRemaining", "elapsed_remaining"}});
+	obs_properties_add_group(props, "grp_time", obs_module_text("Group.Time"), OBS_GROUP_NORMAL, time);
+
+	obs_properties_t *behavior = obs_properties_create();
+	obs_property_t *show = add_list(behavior, "show_mode", "ShowMode",
+					{{"ShowMode.Always", "always"}, {"ShowMode.Track", "track"}});
+	obs_property_set_modified_callback(show, behavior_changed);
+	obs_property_t *secs =
+		obs_properties_add_int(behavior, "show_seconds", obs_module_text("ShowSeconds"), 3, 120, 1);
+	obs_property_int_set_suffix(secs, obs_module_text("Unit.Seconds"));
+	add_list(behavior, "pause_mode", "PauseMode", {{"PauseMode.Dim", "dim"}, {"PauseMode.Hide", "hide"}});
+	obs_property_t *bl =
+		obs_properties_add_text(behavior, "blocklist_text", obs_module_text("Blocklist"), OBS_TEXT_MULTILINE);
+	obs_property_set_long_description(bl, obs_module_text("Blocklist.Description"));
+	std::string bl_help = std::string("<a href='") + obs_module_text("Link.HelpUrl") + "#blocklist'>" +
+			      obs_module_text("Blocklist.Help") + "</a>";
+	obs_properties_add_text(behavior, "blocklist_help", bl_help.c_str(), OBS_TEXT_INFO);
 	obs_properties_add_group(props, "grp_behavior", obs_module_text("Group.Behavior"), OBS_GROUP_NORMAL, behavior);
 
 	obs_properties_t *services = obs_properties_create();
+	obs_property_text_set_info_word_wrap(
+		obs_properties_add_text(services, "services_info", obs_module_text("Services.Info"), OBS_TEXT_INFO), true);
 	static const char *const svc[][2] = {{"svc_yandex", "Service.Yandex"},
 					      {"svc_vk", "Service.Vk"},
 					      {"svc_spotify", "Service.Spotify"},
@@ -628,34 +1159,32 @@ obs_properties_t *card_properties(void *data)
 		obs_properties_add_bool(services, s[0], obs_module_text(s[1]));
 	obs_properties_add_group(props, "grp_services", obs_module_text("Group.Services"), OBS_GROUP_NORMAL, services);
 
+	// Файлы для других источников OBS (текст, изображение)
+	obs_properties_t *files = obs_properties_create();
+	obs_property_t *dir = obs_properties_add_path(files, "text_files_dir", obs_module_text("TextFiles.Dir"),
+						      OBS_PATH_DIRECTORY, nullptr, nullptr);
+	obs_property_set_long_description(dir, obs_module_text("TextFiles.Info"));
+	obs_properties_add_button2(files, "text_files_open", obs_module_text("TextFiles.Open"), open_folder_clicked,
+				   card);
+	obs_properties_add_group(props, "text_files", obs_module_text("TextFiles"), OBS_GROUP_CHECKABLE, files);
+
+	obs_property_t *more = obs_properties_add_bool(props, "show_advanced", obs_module_text("ShowAdvanced"));
+	obs_property_set_modified_callback(more, advanced_changed);
 	obs_properties_t *other = obs_properties_create();
 	obs_properties_add_bool(other, "other_players", obs_module_text("OtherPlayers"));
 	obs_properties_add_bool(other, "video_players", obs_module_text("VideoPlayers"));
 	obs_properties_add_bool(other, "svc_youtube", obs_module_text("Service.YouTubeVideos"));
 	obs_property_t *br = obs_properties_add_bool(other, "browser_smtc", obs_module_text("BrowserSmtc"));
 	obs_property_set_long_description(br, obs_module_text("BrowserSmtc.Description"));
-	obs_property_t *demo = obs_properties_add_bool(other, "demo", obs_module_text("Demo"));
-	obs_property_set_long_description(demo, obs_module_text("Demo.Description"));
 	obs_properties_add_group(props, "grp_other", obs_module_text("Group.Other"), OBS_GROUP_NORMAL, other);
+	add_advanced_group(props, card);
+	refresh_port_info(props);
 
-	// Файлы и API для других программ: текстовые источники OBS, боты, свои виджеты.
-	obs_properties_t *files = obs_properties_create();
-	obs_properties_add_path(files, "text_files_dir", obs_module_text("TextFiles.Dir"), OBS_PATH_DIRECTORY, nullptr,
-				nullptr);
-	obs_properties_add_button2(files, "text_files_open", obs_module_text("TextFiles.Open"), open_folder_clicked,
-				   card);
-	obs_property_t *files_info =
-		obs_properties_add_text(files, "text_files_info", obs_module_text("TextFiles.Info"), OBS_TEXT_INFO);
-	obs_property_text_set_info_word_wrap(files_info, true);
-	obs_properties_add_group(props, "text_files", obs_module_text("TextFiles"), OBS_GROUP_CHECKABLE, files);
-
-	std::string base = runtime_base_url();
-	if (!base.empty()) {
-		std::string api = std::string(obs_module_text("Api.Info")) + "<br><a href='" + base +
-				  "/api/now-playing'>" + base + "/api/now-playing</a> &nbsp;·&nbsp; " + base + "/events";
-		obs_property_text_set_info_word_wrap(obs_properties_add_text(props, "api_info", api.c_str(), OBS_TEXT_INFO),
-						     true);
-	}
+	// License terms and privacy policy at the very bottom, as links (OBS opens them in the browser).
+	std::string legal = std::string("<a href='") + obs_module_text("Link.TermsUrl") + "'>" +
+			    obs_module_text("Link.Terms") + "</a> &nbsp;·&nbsp; <a href='" +
+			    obs_module_text("Link.PrivacyUrl") + "'>" + obs_module_text("Link.Privacy") + "</a>";
+	obs_properties_add_text(props, "legal_links", legal.c_str(), OBS_TEXT_INFO);
 	return props;
 }
 
@@ -784,6 +1313,17 @@ void align_task(void *param)
 	obs_source_release(source);
 }
 
+// Rebuilds an open properties window of the source (UI thread). Takes ownership of the weak reference.
+void update_properties_task(void *param)
+{
+	auto *weak = static_cast<obs_weak_source_t *>(param);
+	if (obs_source_t *src = obs_weak_source_get_source(weak)) {
+		obs_source_update_properties(src);
+		obs_source_release(src);
+	}
+	obs_weak_source_release(weak);
+}
+
 // Агент мог перезапуститься на другом порту — тогда переоткрываем карточку.
 void card_tick(void *data, float seconds)
 {
@@ -797,6 +1337,14 @@ void card_tick(void *data, float seconds)
 	}
 	if (runtime_base_url() != card->applied_base)
 		apply_browser_settings(card);
+	if (card->port_pending) {
+		card->port_pending_time += seconds;
+		const std::string base = runtime_base_url();
+		if ((!base.empty() && base != card->port_pending_from) || card->port_pending_time > 8.0f) {
+			card->port_pending = false;
+			obs_queue_task(OBS_TASK_UI, update_properties_task, obs_source_get_weak_source(card->self), false);
+		}
+	}
 }
 
 // Через перечисление детей OBS активирует/показывает скрытый браузер вместе с нашим источником.

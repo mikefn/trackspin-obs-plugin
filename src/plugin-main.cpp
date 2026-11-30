@@ -47,6 +47,15 @@ bool obs_module_load(void)
 	return true;
 }
 
+// After every module is loaded: the card is a page in OBS's Browser source (obs-browser). Without it the source
+// stays empty; the source properties and a one-time notice explain it (card-source.cpp).
+void obs_module_post_load(void)
+{
+	if (!obs_source_get_display_name("browser_source"))
+		obs_log(LOG_WARNING, "OBS has no Browser source (obs-browser is missing or failed to load): the Trackspin "
+				     "card cannot be displayed");
+}
+
 void obs_module_unload(void)
 {
 	trackspin::runtime_stop();
