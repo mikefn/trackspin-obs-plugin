@@ -28,7 +28,7 @@ install it from the Microsoft Store.
 The plugin works together with the Trackspin agent (`trackspin-agent.exe`), a separate program that reads what is
 playing and serves the card on `127.0.0.1`. The plugin starts it as a separate process and talks to it over local
 HTTP; it doesn't link to it. The agent is not part of this repository and is distributed under its own terms with
-Trackspin from the Microsoft Store and from trackspin.app.
+Trackspin from the Microsoft Store.
 
 ## Build (Windows x64)
 
