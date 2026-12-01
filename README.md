@@ -1,7 +1,21 @@
 # Trackspin OBS plugin
 
-Source code of `trackspin.dll`, the OBS Studio plugin of [Trackspin](https://trackspin.app): a "now playing" card
-for streams. Licensed under the GNU General Public License, version 2 or later (see [LICENSE](LICENSE)).
+English · [Русский](README.ru.md)
+
+**Show the song you're playing on your OBS stream:** title, artist, cover and progress. Trackspin is free and works
+on Windows 10 and 11 with OBS Studio 31.1 or newer.
+
+![A stream with the Trackspin card, demo track](.github/images/stream.png)
+
+**[Get Trackspin from the Microsoft Store](https://apps.microsoft.com/detail/9ND2QC0J6T09)** ·
+[Setup guide](https://trackspin.app/guide) · [Browser extension](https://trackspin.app/extension)
+
+## About this repository
+
+This is the source code of `trackspin.dll`, the OBS Studio plugin of [Trackspin](https://trackspin.app), licensed
+under the GNU General Public License, version 2 or later (see [LICENSE](LICENSE)). **It is not the whole app:** the
+plugin needs the Trackspin agent, a separate closed-source program that comes with Trackspin. To use Trackspin,
+install it from the Microsoft Store.
 
 ## What is in here
 
@@ -31,6 +45,8 @@ The build downloads the OBS Studio sources and prebuilt dependencies listed in `
 ## Versions
 
 Each release of Trackspin is tagged here with the same version as the plugin it ships (`buildspec.json`).
+
+The v0.2.0 tag was updated in December 2026 to add three missing build scripts. The plugin code is the same.
 
 ## Contact
 
