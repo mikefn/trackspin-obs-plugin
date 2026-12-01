@@ -400,7 +400,15 @@ struct Status {
 	std::string now;
 	std::string sources;
 	std::string update; // website build: a newer version on trackspin.app
+	bool need_extension = false; // a browser plays without the extension: link to it after the text
 };
+
+// "Install the extension" → trackspin.app/extension: the page offers the store for the user's browser.
+std::string extension_link()
+{
+	return std::string("<a href='") + obs_module_text("Link.ExtensionUrl") + "'>" +
+	       obs_module_text("Link.Extension") + "</a>";
+}
 
 std::string replace_all(std::string text, const std::string &key, const std::string &value);
 
@@ -442,6 +450,7 @@ Status read_status()
 		} else if (const char *fb = obs_data_get_string(h, "filteredBrowser"); fb && *fb) {
 			// Only the browser's name: without the extension its track can be any tab title.
 			st.now = replace_all(obs_module_text("Status.BrowserFiltered"), "%1", browser_name(fb));
+			st.need_extension = true;
 		}
 	}
 	obs_data_array_t *arr = h ? obs_data_get_array(h, "sources") : nullptr;
@@ -493,7 +502,7 @@ void put_status(obs_properties_t *props)
 	// The demo track is an example, not music that plays: say so
 	const bool demo = st.sources == obs_module_text("Status.Demo");
 	const std::string now = "<span>" + (demo ? std::string(obs_module_text("Status.DemoNow")) + " " : std::string()) +
-				html_escape(st.now) + "</span>";
+				html_escape(st.now) + "</span>" + (st.need_extension ? "<br>" + extension_link() : std::string());
 	const std::string sources = "<span>" + html_escape(st.sources) + "</span>";
 	enum obs_text_info_type type = st.level == Status::Down   ? OBS_TEXT_INFO_ERROR
 				       : st.level == Status::Idle ? OBS_TEXT_INFO_WARNING
@@ -516,6 +525,9 @@ void put_status(obs_properties_t *props)
 		obs_property_set_long_description(p, html.c_str());
 		obs_property_set_visible(p, !st.update.empty());
 	}
+	// Not next to an error. put_status also runs on "Check again", so the block disappears once a stream starts.
+	if (obs_property_t *p = obs_properties_get(props, "grp_review"))
+		obs_property_set_visible(p, st.level != Status::Down && runtime_review_due());
 }
 
 // ── Local port ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -737,6 +749,31 @@ bool status_refresh_clicked(obs_properties_t *props, obs_property_t *, void *dat
 	(void)data;
 	put_status(props);
 	refresh_port_info(props);
+	return true;
+}
+
+// The same Store page for everyone, whatever they think of Trackspin: no question first, no reward. Whether a review
+// was written is not known. The answer is saved only when the Store really opened.
+bool review_open_clicked(obs_properties_t *props, obs_property_t *, void *)
+{
+#ifdef _WIN32
+	const auto r = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open",
+							       L"ms-windows-store://review/?ProductId=9ND2QC0J6T09",
+							       nullptr, nullptr, SW_SHOWNORMAL));
+	if (r <= 32) {
+		obs_log(LOG_WARNING, "cannot open the Microsoft Store review page (error %d)", (int)r);
+		return false;
+	}
+#endif
+	runtime_review_done();
+	obs_property_set_visible(obs_properties_get(props, "grp_review"), false);
+	return true;
+}
+
+bool review_hide_clicked(obs_properties_t *props, obs_property_t *, void *)
+{
+	runtime_review_done();
+	obs_property_set_visible(obs_properties_get(props, "grp_review"), false);
 	return true;
 }
 
@@ -1059,6 +1096,16 @@ obs_properties_t *card_properties(void *data)
 	obs_property_t *upd = obs_properties_add_text(props, "update_notice", "", OBS_TEXT_INFO); // put_status fills it
 	obs_property_text_set_info_word_wrap(upd, true);
 	obs_property_set_visible(upd, false);
+	if (runtime_is_store()) {
+		obs_properties_t *review = obs_properties_create();
+		obs_property_text_set_info_word_wrap(
+			obs_properties_add_text(review, "review_text", obs_module_text("Review.Text"), OBS_TEXT_INFO), true);
+		obs_properties_add_button2(review, "review_open", obs_module_text("Review.Open"), review_open_clicked, nullptr);
+		obs_properties_add_button2(review, "review_hide", obs_module_text("Review.Hide"), review_hide_clicked, nullptr);
+		obs_property_t *g = obs_properties_add_group(props, "grp_review", obs_module_text("Review.Title"),
+							     OBS_GROUP_NORMAL, review);
+		obs_property_set_visible(g, false); // put_status shows it when it's time
+	}
 #ifdef _WIN32
 	if (!browser_available())
 		add_no_browser_group(props, card);
@@ -1176,6 +1223,8 @@ obs_properties_t *card_properties(void *data)
 	obs_properties_add_bool(other, "svc_youtube", obs_module_text("Service.YouTubeVideos"));
 	obs_property_t *br = obs_properties_add_bool(other, "browser_smtc", obs_module_text("BrowserSmtc"));
 	obs_property_set_long_description(br, obs_module_text("BrowserSmtc.Description"));
+	// The description is a tooltip, where links can't be clicked: a line of its own.
+	obs_properties_add_text(other, "extension_link", extension_link().c_str(), OBS_TEXT_INFO);
 	obs_properties_add_group(props, "grp_other", obs_module_text("Group.Other"), OBS_GROUP_NORMAL, other);
 	add_advanced_group(props, card);
 	refresh_port_info(props);

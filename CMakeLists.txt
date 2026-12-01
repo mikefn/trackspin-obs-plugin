@@ -49,6 +49,6 @@ if(WIN32)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ws2_32 advapi32 shell32 ole32)
 endif()
 
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.cpp src/card-source.cpp src/card-source.hpp src/runtime.cpp src/runtime.hpp)
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.cpp src/card-source.cpp src/card-source.hpp src/runtime.cpp src/runtime.hpp src/review-prompt.hpp)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

@@ -20,6 +20,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 // и пересылает ему настройки источника. Агент завершается сам, когда закрывается OBS.
 
 #include "runtime.hpp"
+#include "review-prompt.hpp"
 
 #include <obs-module.h>
 #include <util/platform.h>
@@ -62,6 +63,7 @@ std::string g_settings_file; // settings.json: global plugin settings ("port")
 std::string g_status_json;   // last status read from g_status_file
 int g_manual_port = 0;       // "Local port": 0 = automatic
 bool g_check_updates = true; // "Check for updates" (settings.json "checkUpdates"); sent to the agent with the options
+ReviewState g_review;        // settings.json "review": days with music and the user's answer (Store build only)
 // Steady-clock ms at which the agent restarts on a new port; 0 = nothing scheduled.
 std::atomic<long long> g_restart_at{0};
 std::string g_log_file;
@@ -576,6 +578,68 @@ void on_frontend_event(enum obs_frontend_event event, void *)
 	}
 }
 
+// Local days since 1970-01-01 (the user's calendar day, not UTC); 0 if unknown.
+long long local_day()
+{
+	SYSTEMTIME st = {};
+	GetLocalTime(&st);
+	st.wHour = st.wMinute = st.wSecond = st.wMilliseconds = 0;
+	FILETIME ft = {};
+	if (!SystemTimeToFileTime(&st, &ft))
+		return 0;
+	ULARGE_INTEGER t;
+	t.LowPart = ft.dwLowDateTime;
+	t.HighPart = ft.dwHighDateTime;
+	return (long long)(t.QuadPart / 864000000000ULL) - 134774; // 1601-01-01 to 1970-01-01
+}
+
+void save_review_locked()
+{
+	if (g_settings_file.empty())
+		return;
+	obs_data_t *cfg = obs_data_create_from_json_file(g_settings_file.c_str());
+	if (!cfg)
+		cfg = obs_data_create();
+	obs_data_t *r = obs_data_create();
+	if (g_review.done) { // the dates are not needed any more
+		obs_data_set_bool(r, "done", true);
+	} else {
+		obs_data_set_int(r, "firstDay", g_review.first_day);
+		obs_data_set_int(r, "lastDay", g_review.last_day);
+		obs_data_set_int(r, "days", g_review.days);
+	}
+	obs_data_set_obj(cfg, "review", r);
+	obs_data_release(r);
+	const bool saved = obs_data_save_json_safe(cfg, g_settings_file.c_str(), "tmp", "bak");
+	obs_data_release(cfg);
+	// The backup is the previous file, still with the dates: the privacy policy says they are deleted.
+	if (saved && g_review.done)
+		os_unlink((g_settings_file + ".bak").c_str());
+}
+
+// Counts today if real music (not the demo track) plays. At most one request a minute, none once today is counted.
+void count_review_day()
+{
+	const long long today = local_day();
+	{
+		std::lock_guard<std::mutex> lk(g_mu);
+		if (!g_store.store || g_review.done || g_review.last_day == today)
+			return;
+	}
+	obs_data_t *np = obs_data_create_from_json(runtime_get("/api/now-playing").c_str());
+	if (!np)
+		return;
+	const std::string kind = obs_data_get_string(np, "kind");
+	const bool playing = obs_data_get_bool(np, "active") && !strcmp(obs_data_get_string(np, "status"), "playing") &&
+			     (kind == "extension" || kind == "smtc-app" || kind == "smtc-browser");
+	obs_data_release(np);
+	if (!playing)
+		return;
+	std::lock_guard<std::mutex> lk(g_mu);
+	if (review_count_day(g_review, today))
+		save_review_locked();
+}
+
 // Следит за агентом и перезапускает его при падении (не чаще 5 раз за минуту).
 void watchdog_loop();
 
@@ -640,6 +704,8 @@ void watchdog_loop()
 			check_plugin_update();
 		if (tick % 4 == 0) // every 2 s
 			check_no_browser();
+		if (tick % 120 == 0) // every minute
+			count_review_day();
 		std::lock_guard<std::mutex> lk(g_mu);
 		if (g_stopping)
 			break;
@@ -688,6 +754,13 @@ bool runtime_start()
 			g_manual_port = p >= 1024 && p <= 65535 ? p : 0;
 			obs_data_set_default_bool(cfg, "checkUpdates", true);
 			g_check_updates = obs_data_get_bool(cfg, "checkUpdates");
+			if (obs_data_t *r = obs_data_get_obj(cfg, "review")) {
+				g_review.first_day = obs_data_get_int(r, "firstDay");
+				g_review.last_day = obs_data_get_int(r, "lastDay");
+				g_review.days = (int)obs_data_get_int(r, "days");
+				g_review.done = obs_data_get_bool(r, "done");
+				obs_data_release(r);
+			}
 			obs_data_release(cfg);
 		}
 	}
@@ -794,6 +867,23 @@ bool runtime_is_store()
 	return g_store.store;
 }
 
+bool runtime_review_due()
+{
+	if (!g_store.store || outputs_active())
+		return false;
+	std::lock_guard<std::mutex> lk(g_mu);
+	return review_due(g_review, local_day());
+}
+
+void runtime_review_done()
+{
+	std::lock_guard<std::mutex> lk(g_mu);
+	if (!g_store.store || g_review.done)
+		return;
+	g_review.done = true;
+	save_review_locked();
+}
+
 bool runtime_check_updates()
 {
 	std::lock_guard<std::mutex> lk(g_mu);
@@ -889,6 +979,11 @@ bool runtime_is_store()
 {
 	return false;
 }
+bool runtime_review_due()
+{
+	return false;
+}
+void runtime_review_done() {}
 bool runtime_check_updates()
 {
 	return false;

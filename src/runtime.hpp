@@ -43,6 +43,12 @@ std::string runtime_config_path(const char *sub);
 void runtime_set_manual_port(int port);
 // Microsoft Store build (store-package.txt next to the plugin): the Store updates it, so no update check.
 bool runtime_is_store();
+// "Write a review" block in the source properties: Microsoft Store build only, after music has played on 5 different
+// days and a week since the first of them (src/review-prompt.hpp). Never during a stream, a recording, the replay
+// buffer or the virtual camera. The days and the answer stay in settings.json; nothing is sent anywhere.
+bool runtime_review_due();
+// Either button was clicked: never show the block again.
+void runtime_review_done();
 // "Check for updates" (global plugin setting "checkUpdates" in settings.json, on by default; website build only):
 // the agent asks trackspin.app for the latest version once a day and /api/health reports "updateAvailable".
 bool runtime_check_updates();
