@@ -70,6 +70,14 @@ struct Look {
 	bool hide_on_pause = false;
 	bool show_progress = true;
 	bool outline = false; // thin light edge around the card
+	std::string anim = "fade";     // appearing and track change: fade|slide|pop|none
+	std::string radius = "round";  // corners: round|soft|square
+	std::string shadow = "soft";   // soft|none|strong
+	bool show_cover = true;
+	bool show_artist = true;
+	bool show_album = false; // after the artist in every theme ("Vinyl record" always shows it)
+	std::string label;       // small line above the title ("Now playing"); empty: none. Not in "Strip"
+	std::string idle;        // text on the card when nothing plays; empty: the card hides
 };
 
 struct ThemeSize {
@@ -87,6 +95,8 @@ ThemeSize look_size(const Look &look)
 						 : (vinyl ? ThemeSize{600, 200} : ThemeSize{500, 140});
 	if (look.layout == "vertical" && look.time != "off")
 		s.height += 20; // строка времени под полосой
+	if (!look.label.empty() && (!vinyl || look.layout == "vertical"))
+		s.height += 18; // подпись над треком (горизонтальной «Пластинке» хватает места)
 	s.width = (s.width * look.scale + 50) / 100;
 	s.height = (s.height * look.scale + 50) / 100;
 	return s;
@@ -147,6 +157,22 @@ std::string widget_url(const Look &look)
 			url += "&hideOnPause=1";
 		if (!look.show_progress)
 			url += "&progress=0";
+		if (look.anim != "fade")
+			url += "&anim=" + look.anim;
+		if (look.radius != "round")
+			url += "&radius=" + look.radius;
+		if (look.shadow != "soft")
+			url += "&shadow=" + look.shadow;
+		if (!look.show_cover)
+			url += "&cover=0";
+		if (!look.show_artist)
+			url += "&artist=0";
+		if (look.show_album)
+			url += "&album=1";
+		if (!look.label.empty())
+			url += "&label=" + percent_encode(look.label);
+		if (!look.idle.empty())
+			url += "&idle=" + percent_encode(look.idle);
 		return url;
 	}
 	std::string html =
@@ -175,6 +201,8 @@ struct Card {
 	// card_tick compares it with the background check and rebuilds the window when they differ. Under g_status_mu.
 	std::string status_shown;
 	float status_timer = 0.0f;
+	obs_hotkey_id reveal_hotkey = OBS_INVALID_HOTKEY_ID; // "Show the card for a few seconds"
+	int reveal_seconds = 10;                             // the same N as "for N seconds after a track change"
 };
 
 // The status in an open properties window follows the player by itself. OBS can't change one line of that window,
@@ -259,6 +287,26 @@ void card_update(void *data, obs_data_t *settings)
 	card->margin = (int)obs_data_get_int(settings, "position_margin");
 	card->align_timer = 1.0f; // выровнять на ближайшем кадре
 	look.show_progress = obs_data_get_bool(settings, "show_progress");
+	look.anim = str("animation", "fade");
+	look.radius = str("corners", "round");
+	look.shadow = str("shadow", "soft");
+	look.show_cover = obs_data_get_bool(settings, "show_cover");
+	look.show_artist = obs_data_get_bool(settings, "show_artist");
+	look.show_album = obs_data_get_bool(settings, "show_album");
+	auto trimmed = [&](const char *key, size_t max) {
+		std::string v = str(key, "");
+		const size_t a = v.find_first_not_of(" \t\r\n"), b = v.find_last_not_of(" \t\r\n");
+		v = a == std::string::npos ? std::string() : v.substr(a, b - a + 1);
+		if (v.size() > max) { // only bounds the URL (the card cuts by characters); never split a UTF-8 character
+			while (max > 0 && (static_cast<unsigned char>(v[max]) & 0xC0) == 0x80)
+				--max;
+			v.resize(max);
+		}
+		return v;
+	};
+	look.label = trimmed("card_label", 160);
+	look.idle = trimmed("idle_text", 240);
+	card->reveal_seconds = (int)obs_data_get_int(settings, "show_seconds");
 	apply_browser_settings(card);
 
 	RuntimeOptions opts;
@@ -306,6 +354,25 @@ void card_update(void *data, obs_data_t *settings)
 	// keystroke, and applying "4", "45", "450" would restart the agent on each of them.
 }
 
+// Hotkey "Show the card for a few seconds": the page gets the event through obs-browser's javascript_event and keeps
+// the card visible for N seconds, also on pause and outside "for N seconds after a track change".
+void reveal_pressed(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
+{
+	auto *card = static_cast<Card *>(data);
+	if (!pressed || !card->browser)
+		return;
+	proc_handler_t *ph = obs_source_get_proc_handler(card->browser);
+	if (!ph)
+		return;
+	const std::string json = "{\"seconds\":" + std::to_string(std::clamp(card->reveal_seconds, 1, 120)) + "}";
+	calldata_t cd;
+	calldata_init(&cd);
+	calldata_set_string(&cd, "eventName", "trackspinReveal");
+	calldata_set_string(&cd, "jsonString", json.c_str());
+	proc_handler_call(ph, "javascript_event", &cd);
+	calldata_free(&cd);
+}
+
 void *card_create(obs_data_t *settings, obs_source_t *source)
 {
 	auto *card = new Card();
@@ -324,6 +391,8 @@ void *card_create(obs_data_t *settings, obs_source_t *source)
 	obs_data_erase(settings, "status_now");
 	obs_data_erase(settings, "status_sources");
 	card_update(card, settings);
+	card->reveal_hotkey =
+		obs_hotkey_register_source(source, "trackspin.reveal", obs_module_text("Hotkey.Reveal"), reveal_pressed, card);
 	++g_cards;
 	if (!g_status_run.exchange(true))
 		g_status_thread = std::thread(status_loop);
@@ -333,6 +402,8 @@ void *card_create(obs_data_t *settings, obs_source_t *source)
 void card_destroy(void *data)
 {
 	auto *card = static_cast<Card *>(data);
+	if (card->reveal_hotkey != OBS_INVALID_HOTKEY_ID)
+		obs_hotkey_unregister(card->reveal_hotkey);
 	if (card->browser)
 		obs_source_release(card->browser);
 	--g_cards;
@@ -358,6 +429,12 @@ void card_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "position_margin", 40);
 	obs_data_set_default_string(settings, "pause_mode", "dim");
 	obs_data_set_default_bool(settings, "show_progress", true);
+	obs_data_set_default_string(settings, "animation", "fade");
+	obs_data_set_default_string(settings, "corners", "round");
+	obs_data_set_default_string(settings, "shadow", "soft");
+	obs_data_set_default_bool(settings, "show_cover", true);
+	obs_data_set_default_bool(settings, "show_artist", true);
+	obs_data_set_default_bool(settings, "show_album", false);
 	obs_data_set_default_bool(settings, "svc_yandex", true);
 	obs_data_set_default_bool(settings, "svc_vk", true);
 	obs_data_set_default_bool(settings, "svc_spotify", true);
@@ -1263,13 +1340,26 @@ obs_properties_t *card_properties(void *data)
 	obs_property_set_modified_callback(obs_properties_get(look, "theme"), theme_changed);
 	add_list(look, "layout", "Layout", {{"Layout.Horizontal", "horizontal"}, {"Layout.Vertical", "vertical"}});
 	add_list(look, "background", "Background",
-		 {{"Background.Dark", "dark"}, {"Background.Light", "light"}, {"Background.Cover", "cover"}});
+		 {{"Background.Dark", "dark"},
+		  {"Background.Light", "light"},
+		  {"Background.Cover", "cover"},
+		  {"Background.Blur", "blur"}});
 	obs_property_int_set_suffix(
 		obs_properties_add_int_slider(look, "bg_transparency", obs_module_text("BgTransparency"), 0, 100, 5), "%");
 	add_list(look, "font", "Font",
 		 {{"Font.System", "system"}, {"Font.Onest", "onest"}, {"Font.Unbounded", "unbounded"}});
 	obs_property_t *ol = obs_properties_add_bool(look, "card_outline", obs_module_text("Outline"));
 	obs_property_set_long_description(ol, obs_module_text("Outline.Description"));
+	add_list(look, "corners", "Corners",
+		 {{"Corners.Round", "round"}, {"Corners.Soft", "soft"}, {"Corners.Square", "square"}});
+	add_list(look, "shadow", "Shadow",
+		 {{"Shadow.Soft", "soft"}, {"Shadow.None", "none"}, {"Shadow.Strong", "strong"}});
+	obs_properties_add_bool(look, "show_cover", obs_module_text("ShowCover"));
+	obs_properties_add_bool(look, "show_artist", obs_module_text("ShowArtist"));
+	obs_property_t *album = obs_properties_add_bool(look, "show_album", obs_module_text("ShowAlbum"));
+	obs_property_set_long_description(album, obs_module_text("ShowAlbum.Description"));
+	obs_property_t *lbl = obs_properties_add_text(look, "card_label", obs_module_text("CardLabel"), OBS_TEXT_DEFAULT);
+	obs_property_set_long_description(lbl, obs_module_text("CardLabel.Description"));
 	obs_property_t *pos = add_list(look, "position", "Position",
 				       {{"Position.Manual", "manual"},
 					{"Position.TopLeft", "top_left"},
@@ -1310,6 +1400,15 @@ obs_properties_t *card_properties(void *data)
 		obs_properties_add_int(behavior, "show_seconds", obs_module_text("ShowSeconds"), 3, 120, 1);
 	obs_property_int_set_suffix(secs, obs_module_text("Unit.Seconds"));
 	add_list(behavior, "pause_mode", "PauseMode", {{"PauseMode.Dim", "dim"}, {"PauseMode.Hide", "hide"}});
+	add_list(behavior, "animation", "Animation",
+		 {{"Animation.Fade", "fade"},
+		  {"Animation.Slide", "slide"},
+		  {"Animation.Pop", "pop"},
+		  {"Animation.None", "none"}});
+	obs_property_t *idle = obs_properties_add_text(behavior, "idle_text", obs_module_text("IdleText"), OBS_TEXT_DEFAULT);
+	obs_property_set_long_description(idle, obs_module_text("IdleText.Description"));
+	obs_property_text_set_info_word_wrap(
+		obs_properties_add_text(behavior, "reveal_info", obs_module_text("Hotkey.Info"), OBS_TEXT_INFO), true);
 	obs_property_t *bl =
 		obs_properties_add_text(behavior, "blocklist_text", obs_module_text("Blocklist"), OBS_TEXT_MULTILINE);
 	obs_property_set_long_description(bl, obs_module_text("Blocklist.Description"));
