@@ -29,6 +29,8 @@ bool runtime_start();
 void runtime_stop();
 // Настройки общие; применяются из свойств источника «Сейчас играет» (последний изменённый — главный).
 void runtime_set_options(const RuntimeOptions &opts);
+// The options last set (for the status in the properties: which services are switched off).
+RuntimeOptions runtime_options();
 // OBS has no Browser source, so the card can't be drawn: the agent explains it in a dialog over OBS once per session
 // (deferred while streaming or recording).
 void runtime_notice_no_browser();

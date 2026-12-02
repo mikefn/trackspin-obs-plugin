@@ -41,6 +41,12 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <initializer_list>
 #include <utility>
 #include <string>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <vector>
 
 namespace trackspin {
 namespace {
@@ -165,7 +171,39 @@ struct Card {
 	bool port_pending = false;
 	std::string port_pending_from;
 	float port_pending_time = 0.0f;
+	// Status shown in this card's properties (Status::sig at the last put_status); empty until they are opened.
+	// card_tick compares it with the background check and rebuilds the window when they differ. Under g_status_mu.
+	std::string status_shown;
+	float status_timer = 0.0f;
 };
+
+// The status in an open properties window follows the player by itself. OBS can't change one line of that window,
+// only rebuild all of it (obs_source_update_properties), so a background thread reads the status every 1.5 s and
+// card_tick asks for a rebuild when it differs from what the window shows. Not while the user works in OBS: a rebuild
+// would move the cursor out of a text field or close an open list.
+std::mutex g_status_mu;
+std::string g_status_latest; // Status::sig from the background check; under g_status_mu
+std::atomic<bool> g_status_run{false};
+std::atomic<int> g_cards{0};
+std::thread g_status_thread;
+
+// OBS is the active program and the user typed, clicked or scrolled in the last 2.5 s.
+bool user_busy()
+{
+#ifdef _WIN32
+	DWORD pid = 0;
+	GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+	if (pid != GetCurrentProcessId())
+		return false;
+	LASTINPUTINFO li = {sizeof(li), 0};
+	return GetLastInputInfo(&li) && GetTickCount() - li.dwTime < 2500;
+#else
+	return false;
+#endif
+}
+
+void status_loop(); // below read_status
+
 
 // The card is a page in OBS's Browser source (obs-browser). Some OBS copies lack it: files removed, a broken
 // install, a build without it. The type is registered by the time sources are created and properties are shown.
@@ -286,6 +324,9 @@ void *card_create(obs_data_t *settings, obs_source_t *source)
 	obs_data_erase(settings, "status_now");
 	obs_data_erase(settings, "status_sources");
 	card_update(card, settings);
+	++g_cards;
+	if (!g_status_run.exchange(true))
+		g_status_thread = std::thread(status_loop);
 	return card;
 }
 
@@ -294,6 +335,7 @@ void card_destroy(void *data)
 	auto *card = static_cast<Card *>(data);
 	if (card->browser)
 		obs_source_release(card->browser);
+	--g_cards;
 	delete card;
 }
 
@@ -398,7 +440,9 @@ std::string bidi_isolate(const std::string &text)
 struct Status {
 	enum Level { Ok, Idle, Down } level = Ok;
 	std::string now;
-	std::string sources;
+	std::string sources; // rich text: one line per source, already escaped
+	bool demo = false;   // only the demo track: the card shows an example, not music
+	std::string sig;     // everything above in one string: changes when the window should be rebuilt
 	std::string update; // website build: a newer version on trackspin.app
 	bool need_extension = false; // a browser plays without the extension: link to it after the text
 };
@@ -424,13 +468,21 @@ Status read_status()
 		st.level = Status::Down;
 		st.now = obs_module_text("Status.AgentDown");
 		st.sources = "—";
+		st.sig = "down";
 		return st;
 	}
 	obs_data_t *np = obs_data_create_from_json(runtime_get("/api/now-playing").c_str());
 	// Without the Browser source keep that text; the player list below still helps.
 	const bool no_browser = st.level == Status::Down;
-	if (!no_browser && np && obs_data_get_bool(np, "active")) {
-		st.now = bidi_isolate(obs_data_get_string(np, "artist")) + " — " +
+	std::string shown_id, shown_key, shown_status;
+	if (np && obs_data_get_bool(np, "active")) {
+		shown_id = obs_data_get_string(np, "source");
+		shown_status = obs_data_get_string(np, "status");
+		shown_key = std::string(obs_data_get_string(np, "artist")) + "\n" + obs_data_get_string(np, "title");
+	}
+	if (!no_browser && !shown_id.empty()) {
+		st.now = std::string(obs_module_text(shown_status == "playing" ? "Status.Playing" : "Status.Paused")) +
+			 ": " + bidi_isolate(obs_data_get_string(np, "artist")) + " — " +
 			 bidi_isolate(obs_data_get_string(np, "title")) + " · " + source_name(np);
 	} else if (!no_browser) {
 		st.level = Status::Idle;
@@ -441,72 +493,149 @@ Status read_status()
 	obs_data_t *h = obs_data_create_from_json(health.c_str());
 	if (h)
 		st.update = obs_data_get_string(h, "updateAvailable");
-	if (st.level == Status::Idle && h) {
+	std::string hidden_title;
+	if (h) {
 		if (obs_data_t *hid = obs_data_get_obj(h, "hidden")) {
-			st.now = std::string(obs_module_text("Status.Hidden")) + ": " +
-				 bidi_isolate(obs_data_get_string(hid, "artist")) + " — " +
-				 bidi_isolate(obs_data_get_string(hid, "title"));
+			hidden_title = obs_data_get_string(hid, "title");
+			if (st.level == Status::Idle)
+				st.now = std::string(obs_module_text("Status.Hidden")) + ": " +
+					 bidi_isolate(obs_data_get_string(hid, "artist")) + " — " + bidi_isolate(hidden_title);
 			obs_data_release(hid);
-		} else if (const char *fb = obs_data_get_string(h, "filteredBrowser"); fb && *fb) {
+		} else if (const char *fb = obs_data_get_string(h, "filteredBrowser"); st.level == Status::Idle && fb && *fb) {
 			// Only the browser's name: without the extension its track can be any tab title.
 			st.now = replace_all(obs_module_text("Status.BrowserFiltered"), "%1", browser_name(fb));
 			st.need_extension = true;
 		}
 	}
+	// One line per source: what it is, whether it plays, and whether it is the one on the card (and if not, why).
+	const RuntimeOptions opts = runtime_options();
+	// Other players and unknown sites have their own switches and are not reported here.
+	auto service_on = [&opts](const std::string &svc) {
+		const std::pair<const char *, bool> on[] = {
+			{"yandex", opts.yandex},           {"vk", opts.vk},           {"spotify", opts.spotify},
+			{"apple-music", opts.appleMusic},  {"youtube-music", opts.youtubeMusic}, {"youtube", opts.youtube},
+			{"soundcloud", opts.soundcloud},   {"deezer", opts.deezer},   {"tidal", opts.tidal},
+			{"amazon-music", opts.amazonMusic}};
+		for (const auto &o : on)
+			if (svc == o.first)
+				return o.second;
+		return true;
+	};
 	obs_data_array_t *arr = h ? obs_data_get_array(h, "sources") : nullptr;
-	std::string list;
-	for (size_t i = 0, n = arr ? obs_data_array_count(arr) : 0; i < n; ++i) {
+	const size_t n = arr ? obs_data_array_count(arr) : 0;
+	std::set<std::string> ext_browsers; // a browser with the extension also shows up as its media session: skip that
+	for (size_t i = 0; i < n; ++i) {
 		obs_data_t *src = obs_data_array_item(arr, i);
-		const char *kind = obs_data_get_string(src, "kind");
-		const char *app = obs_data_get_string(src, "app");
-		std::string item;
-		if (!strcmp(kind, "smtc-app"))
-			item = source_name(src) + " (" + obs_module_text("Status.App") + ")";
-		else if (!strcmp(kind, "extension"))
-			item = std::string(browser_name(app)) + " (" + obs_module_text("Status.Extension") + ")";
-		else if (!strcmp(kind, "smtc-browser"))
-			item = std::string(browser_name(app)) + " (" + obs_module_text("Status.NoExtension") + ")";
+		if (!strcmp(obs_data_get_string(src, "kind"), "extension"))
+			ext_browsers.insert(obs_data_get_string(src, "app"));
+		obs_data_release(src);
+	}
+	std::vector<std::string> lines;
+	bool only_demo = n > 0;
+	for (size_t i = 0; i < n; ++i) {
+		obs_data_t *src = obs_data_array_item(arr, i);
+		const std::string kind = obs_data_get_string(src, "kind");
+		const std::string app = obs_data_get_string(src, "app");
+		const std::string svc = obs_data_get_string(src, "service");
+		const std::string status = obs_data_get_string(src, "status");
+		const std::string id = obs_data_get_string(src, "id");
+		const std::string title = obs_data_get_string(src, "title");
+		std::string name;
+		if (kind == "smtc-app") {
+			name = source_name(src) + " (" + obs_module_text("Status.App") + ")";
+		} else if (kind == "extension") {
+			name = browser_name(app.c_str());
+			if (!svc.empty() && svc != "unknown")
+				name += ", " + std::string(service_name(svc.c_str()));
+			name += std::string(" (") + obs_module_text("Status.Extension") + ")";
+		} else if (kind == "smtc-browser") {
+			if (ext_browsers.count(app)) {
+				obs_data_release(src);
+				continue;
+			}
+			name = std::string(browser_name(app.c_str())) + " (" + obs_module_text("Status.NoExtension") + ")";
+		} else {
+			name = obs_module_text("Status.Demo");
+		}
+		if (kind != "mock")
+			only_demo = false;
+		// The card merges one track from several sources (an app and a remote, a site and its media session).
+		const bool on_card = !shown_id.empty() && (id == shown_id || (!title.empty() && shown_key.size() > 1 &&
+									 shown_key.substr(shown_key.find('\n') + 1) == title &&
+									 status == shown_status));
+		const char *state;
+		if (on_card)
+			state = status == "playing" ? "Src.OnCardPlaying" : "Src.OnCardPaused";
+		else if (status == "playing" && !service_on(svc))
+			state = "Src.ServiceOff";
+		else if (status == "playing" && kind == "smtc-browser" && !opts.browser_without_extension)
+			state = "Src.NoExtension";
+		else if (!hidden_title.empty() && title == hidden_title)
+			state = "Src.Hidden";
+		else if (status == "playing")
+			state = shown_status == "playing" ? "Src.AlsoPlaying" : "Src.Playing";
+		else if (status == "paused")
+			state = "Src.Paused";
 		else
-			item = obs_module_text("Status.Demo");
-		if (list.find(item) == std::string::npos)
-			list += (list.empty() ? "" : ", ") + item;
+			state = "Src.Stopped";
+		const std::string line = html_escape(name) + " — " + html_escape(obs_module_text(state));
+		if (std::find(lines.begin(), lines.end(), line) == lines.end())
+			lines.push_back(line);
 		obs_data_release(src);
 	}
 	obs_data_array_release(arr);
 	obs_data_release(h);
-	// A browser with the extension also shows up as a media session ("without extension"): name it once.
-	for (const char *b : {"Chrome", "Edge", "Firefox", "Opera", "Yandex Browser", "Brave", "Vivaldi"}) {
-		const std::string with = std::string(b) + " (" + obs_module_text("Status.Extension") + ")";
-		const std::string without = std::string(b) + " (" + obs_module_text("Status.NoExtension") + ")";
-		size_t pos;
-		if (list.find(with) != std::string::npos && (pos = list.find(without)) != std::string::npos) {
-			const bool first = pos == 0;
-			list.erase(first ? pos : pos - 2, without.size() + 2);
-			if (first && list.compare(0, 2, ", ") == 0)
-				list.erase(0, 2);
-		}
-	}
-	st.sources = list.empty() ? obs_module_text("Status.None") : list;
+	st.demo = only_demo;
+	std::string list;
+	for (const auto &l : lines)
+		list += (list.empty() ? "" : "<br>") + l;
+	st.sources = list.empty() ? html_escape(obs_module_text("Status.None")) : list;
+	st.sig = std::to_string(st.level) + "\n" + st.now + "\n" + st.sources + "\n" + st.update +
+		 (st.need_extension ? "\next" : "");
 	return st;
+}
+
+void status_loop()
+{
+	while (g_status_run) {
+		if (g_cards > 0) {
+			const std::string sig = read_status().sig;
+			std::lock_guard<std::mutex> lk(g_status_mu);
+			g_status_latest = sig;
+		}
+		for (int i = 0; i < 15 && g_status_run; ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
 }
 
 // Status text goes into the long description, not the source settings: OBS shows an info property's long
 // description when its value is empty, keeping the caption on the left. Writing it into settings made OBS ask
 // "unsaved changes?" on Cancel even when nothing was changed.
-void put_status(obs_properties_t *props)
+void put_status(obs_properties_t *props, Card *card)
 {
 	if (!props)
 		return;
 	Status st = read_status();
+	if (card) {
+		std::lock_guard<std::mutex> lk(g_status_mu);
+		card->status_shown = st.sig;
+	}
 	// QLabel uses Qt::AutoText: a title like «<a href=…>» would become markup, so escape and wrap in <span>.
 	// The demo track is an example, not music that plays: say so
-	const bool demo = st.sources == obs_module_text("Status.Demo");
-	const std::string now = "<span>" + (demo ? std::string(obs_module_text("Status.DemoNow")) + " " : std::string()) +
+	const bool demo = st.demo;
+	// Nothing playing is normal, not a warning: the logo's orange instead of the theme's yellow. The exact #F04A26 is
+	// too dim for small text, so it is lighter on dark themes (5:1 on the default one) and deeper on light ones.
+	const bool nothing = st.level == Status::Idle && st.now == obs_module_text("Status.Nothing");
+	const std::string color = !nothing                       ? ""
+				  : obs_frontend_is_theme_dark() ? " style='color:#ff6a45'"
+								 : " style='color:#b8341a'";
+	const std::string now = "<span" + color + ">" +
+				(demo ? std::string(obs_module_text("Status.DemoNow")) + " " : std::string()) +
 				html_escape(st.now) + "</span>" + (st.need_extension ? "<br>" + extension_link() : std::string());
-	const std::string sources = "<span>" + html_escape(st.sources) + "</span>";
-	enum obs_text_info_type type = st.level == Status::Down   ? OBS_TEXT_INFO_ERROR
-				       : st.level == Status::Idle ? OBS_TEXT_INFO_WARNING
-								  : OBS_TEXT_INFO_NORMAL;
+	const std::string sources = "<span>" + st.sources + "</span>";
+	enum obs_text_info_type type = st.level == Status::Down               ? OBS_TEXT_INFO_ERROR
+				       : st.level == Status::Idle && !nothing ? OBS_TEXT_INFO_WARNING
+									      : OBS_TEXT_INFO_NORMAL;
 	if (obs_property_t *p = obs_properties_get(props, "status_now")) {
 		obs_property_set_long_description(p, now.c_str());
 		obs_property_text_set_info_type(p, type);
@@ -746,8 +875,7 @@ bool theme_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settin
 
 bool status_refresh_clicked(obs_properties_t *props, obs_property_t *, void *data)
 {
-	(void)data;
-	put_status(props);
+	put_status(props, static_cast<Card *>(data));
 	refresh_port_info(props);
 	return true;
 }
@@ -1127,7 +1255,7 @@ obs_properties_t *card_properties(void *data)
 	obs_property_set_long_description(demo, obs_module_text("Demo.Description"));
 	obs_properties_add_group(props, "grp_status", obs_module_text("Group.Status"), OBS_GROUP_NORMAL, status);
 
-	put_status(props);
+	put_status(props, card);
 
 	obs_properties_t *look = obs_properties_create();
 	add_list(look, "theme", "Theme",
@@ -1386,6 +1514,21 @@ void card_tick(void *data, float seconds)
 	}
 	if (runtime_base_url() != card->applied_base)
 		apply_browser_settings(card);
+	card->status_timer += seconds;
+	if (card->status_timer >= 1.0f) {
+		card->status_timer = 0.0f;
+		bool rebuild = false;
+		{
+			std::lock_guard<std::mutex> lk(g_status_mu);
+			if (!card->status_shown.empty() && !g_status_latest.empty() && g_status_latest != card->status_shown &&
+			    !user_busy()) {
+				card->status_shown = g_status_latest; // once per change; the rebuild sets the real value
+				rebuild = true;
+			}
+		}
+		if (rebuild)
+			obs_queue_task(OBS_TASK_UI, update_properties_task, obs_source_get_weak_source(card->self), false);
+	}
 	if (card->port_pending) {
 		card->port_pending_time += seconds;
 		const std::string base = runtime_base_url();
@@ -1455,6 +1598,12 @@ void register_card_source()
 	} else {
 		obs_register_source(&info);
 	}
+}
+
+void stop_card_source()
+{
+	if (g_status_run.exchange(false) && g_status_thread.joinable())
+		g_status_thread.join();
 }
 
 } // namespace trackspin

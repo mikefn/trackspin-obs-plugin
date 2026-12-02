@@ -58,6 +58,7 @@ void obs_module_post_load(void)
 
 void obs_module_unload(void)
 {
+	trackspin::stop_card_source();
 	trackspin::runtime_stop();
 	obs_log(LOG_INFO, "plugin unloaded");
 }

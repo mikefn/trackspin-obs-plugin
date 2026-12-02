@@ -917,6 +917,12 @@ std::string runtime_port_status()
 	return g_status_json;
 }
 
+RuntimeOptions runtime_options()
+{
+	std::lock_guard<std::mutex> lk(g_mu);
+	return g_opts;
+}
+
 std::string runtime_get(const char *path)
 {
 	std::string base, token;
@@ -958,6 +964,10 @@ bool runtime_start()
 }
 void runtime_stop() {}
 void runtime_set_options(const RuntimeOptions &) {}
+RuntimeOptions runtime_options()
+{
+	return {};
+}
 void runtime_notice_no_browser() {}
 std::string runtime_base_url()
 {
