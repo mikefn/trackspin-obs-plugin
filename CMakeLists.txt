@@ -36,7 +36,8 @@ endif()
 
 # Плагин (GPL) не содержит логики: только запуск агента и HTTP-клиент для передачи ему настроек.
 include(FetchContent)
-FetchContent_Declare(httplib GIT_REPOSITORY https://github.com/yhirose/cpp-httplib.git GIT_TAG v0.66.0 GIT_SHALLOW TRUE)
+# v0.66.0; pinned to the commit so a moved tag cannot change the build
+FetchContent_Declare(httplib GIT_REPOSITORY https://github.com/yhirose/cpp-httplib.git GIT_TAG cdcd2ac6e6d5548b5a9130fb39ab76d2c6c614b0)
 set(HTTPLIB_REQUIRE_OPENSSL OFF CACHE INTERNAL "")
 set(HTTPLIB_USE_OPENSSL_IF_AVAILABLE OFF CACHE INTERNAL "")
 set(HTTPLIB_USE_ZLIB_IF_AVAILABLE OFF CACHE INTERNAL "")

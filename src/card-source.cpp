@@ -78,6 +78,14 @@ struct Look {
 	bool show_album = false; // after the artist in every theme ("Vinyl record" always shows it)
 	std::string label;       // small line above the title ("Now playing"); empty: none. Not in "Strip"
 	std::string idle;        // text on the card when nothing plays; empty: the card hides
+	// Festive look (web/widget/festive.js). It draws the whole card, so background, corners, shadow, outline and bar
+	// color are not used with it.
+	std::string festive = "off";   // off|dusk|tree|kraft|box|bulbs|garland
+	std::string festive_variant;   // dusk: dusk|night|dawn; tree: whole|near
+	std::string festive_color;     // depends on the look; bulbs: "custom" takes festive_custom
+	std::string festive_custom;    // RRGGBB
+	std::string blink = "turn";    // lights: turn|soft|run|spark|still
+	std::string motion = "full";   // full|calm|off
 };
 
 struct ThemeSize {
@@ -85,9 +93,41 @@ struct ThemeSize {
 	int height;
 };
 
+// Festive cards are larger and reach over their edge (bow, bulbs, fir branches), so the page has wider margins.
+// The numbers must stay equal to SIZE and size() in web/widget/festive.js.
+ThemeSize festive_size(const Look &look)
+{
+	struct Margins {
+		int side, top, bottom;
+	};
+	static const struct {
+		const char *id;
+		Margins card, strip;
+		int tall_compact, tall_vinyl; // height of the vertical card
+	} looks[] = {{"dusk", {12, 28, 14}, {12, 22, 12}, 368, 438},    {"tree", {12, 12, 14}, {12, 12, 12}, 338, 382},
+		     {"kraft", {12, 12, 14}, {12, 12, 12}, 350, 394},   {"box", {16, 52, 14}, {16, 34, 12}, 352, 396},
+		     {"bulbs", {40, 40, 40}, {24, 24, 24}, 336, 380},   {"garland", {42, 44, 14}, {26, 26, 12}, 352, 396}};
+	const auto *f = &looks[0];
+	for (const auto &l : looks)
+		if (look.festive == l.id)
+			f = &l;
+	if (look.theme == kThemeStrip)
+		return ThemeSize{440 + 2 * f->strip.side, 50 + f->strip.top + f->strip.bottom};
+	const bool vinyl = look.theme == kThemeVinyl, tall = look.layout == "vertical";
+	ThemeSize s = tall ? (vinyl ? ThemeSize{310, f->tall_vinyl} : ThemeSize{260, f->tall_compact})
+			   : (vinyl ? ThemeSize{590, 184} : ThemeSize{480, 130});
+	if (!vinyl || tall)
+		s.height += (look.label.empty() ? 0 : 18) + (look.time == "off" ? 0 : 18);
+	return ThemeSize{s.width + 2 * f->card.side, s.height + f->card.top + f->card.bottom};
+}
+
 // Размер страницы = карточка + отступ 12 px со всех сторон (см. web/widget/style.css), умноженный на масштаб.
 ThemeSize look_size(const Look &look)
 {
+	if (look.festive != "off") {
+		const ThemeSize f = festive_size(look);
+		return ThemeSize{(f.width * look.scale + 50) / 100, (f.height * look.scale + 50) / 100};
+	}
 	const bool vinyl = look.theme == kThemeVinyl;
 	if (look.theme == kThemeStrip) // one line, always horizontal
 		return ThemeSize{(464 * look.scale + 50) / 100, (68 * look.scale + 50) / 100};
@@ -136,15 +176,16 @@ std::string widget_url(const Look &look)
 		std::string url = base + "/widget?theme=" + look.theme;
 		if (look.layout != "horizontal" && look.theme != kThemeStrip)
 			url += "&layout=" + look.layout;
-		if (look.outline)
+		const bool plain = look.festive == "off";
+		if (plain && look.outline)
 			url += "&outline=1";
-		if (look.bg != "dark")
+		if (plain && look.bg != "dark")
 			url += "&bg=" + look.bg;
-		if (look.bg_alpha > 0)
+		if (plain && look.bg_alpha > 0)
 			url += "&bgAlpha=" + std::to_string(look.bg_alpha);
 		if (look.font != "system")
 			url += "&font=" + look.font;
-		if (!look.accent.empty())
+		if (plain && !look.accent.empty())
 			url += "&accent=" + look.accent;
 		if (look.scale != 100)
 			url += "&scale=" + std::to_string(look.scale / 100) + "." + (look.scale % 100 < 10 ? "0" : "") +
@@ -159,9 +200,9 @@ std::string widget_url(const Look &look)
 			url += "&progress=0";
 		if (look.anim != "fade")
 			url += "&anim=" + look.anim;
-		if (look.radius != "round")
+		if (plain && look.radius != "round")
 			url += "&radius=" + look.radius;
-		if (look.shadow != "soft")
+		if (plain && look.shadow != "soft")
 			url += "&shadow=" + look.shadow;
 		if (!look.show_cover)
 			url += "&cover=0";
@@ -173,6 +214,19 @@ std::string widget_url(const Look &look)
 			url += "&label=" + percent_encode(look.label);
 		if (!look.idle.empty())
 			url += "&idle=" + percent_encode(look.idle);
+		if (!plain) {
+			url += "&winter=" + look.festive;
+			if (!look.festive_variant.empty())
+				url += "&wv=" + look.festive_variant;
+			if (!look.festive_color.empty())
+				url += "&wc=" + look.festive_color;
+			if (look.festive_color == "custom")
+				url += "&wcc=" + look.festive_custom;
+			if (look.blink != "turn")
+				url += "&blink=" + look.blink;
+			if (look.motion != "full")
+				url += "&motion=" + look.motion;
+		}
 		return url;
 	}
 	std::string html =
@@ -181,6 +235,16 @@ std::string widget_url(const Look &look)
 		"background:rgba(150,30,30,.85)}</style><div>Trackspin: the background program did not start "
 		"(agent is not running). See OBS log.</div>";
 	return "data:text/html;charset=utf-8," + percent_encode(html);
+}
+
+// The chosen festive look; a value this version doesn't know counts as "off".
+std::string festive_look(obs_data_t *settings)
+{
+	const std::string v = obs_data_get_string(settings, "winter_look");
+	for (const char *id : {"dusk", "tree", "kraft", "box", "bulbs", "garland"})
+		if (v == id)
+			return v;
+	return "off";
 }
 
 struct Card {
@@ -203,6 +267,11 @@ struct Card {
 	float status_timer = 0.0f;
 	obs_hotkey_id reveal_hotkey = OBS_INVALID_HOTKEY_ID; // "Show the card for a few seconds"
 	int reveal_seconds = 10;                             // the same N as "for N seconds after a track change"
+	// Festive looks only (draw_with_glow). The render thread reads festive; the textures belong to the graphics thread.
+	std::atomic<bool> festive{false};
+	gs_texrender_t *page = nullptr;
+	gs_effect_t *glow = nullptr;
+	bool glow_failed = false;
 };
 
 // The status in an open properties window follows the player by itself. OBS can't change one line of that window,
@@ -306,6 +375,20 @@ void card_update(void *data, obs_data_t *settings)
 	};
 	look.label = trimmed("card_label", 160);
 	look.idle = trimmed("idle_text", 240);
+	look.festive = festive_look(settings);
+	card->festive = look.festive != "off";
+	look.festive_variant = look.festive == "dusk"   ? str("festive_sky", "dusk")
+			       : look.festive == "tree" ? str("festive_tree", "whole")
+							: "";
+	look.festive_color = look.festive == "tree"      ? str("festive_balls", "red")
+			     : look.festive == "kraft"   ? str("festive_twine", "red")
+			     : look.festive == "box"     ? str("festive_box", "red")
+			     : look.festive == "bulbs"   ? str("festive_bulbs", "multi")
+			     : look.festive == "garland" ? str("festive_light", "warm")
+							 : "";
+	look.festive_custom = color_hex(obs_data_get_int(settings, "festive_bulbs_custom"));
+	look.blink = str("festive_blink", "turn");
+	look.motion = str("festive_motion", "full");
 	card->reveal_seconds = (int)obs_data_get_int(settings, "show_seconds");
 	apply_browser_settings(card);
 
@@ -406,6 +489,12 @@ void card_destroy(void *data)
 		obs_hotkey_unregister(card->reveal_hotkey);
 	if (card->browser)
 		obs_source_release(card->browser);
+	if (card->page || card->glow) {
+		obs_enter_graphics();
+		gs_texrender_destroy(card->page);
+		gs_effect_destroy(card->glow);
+		obs_leave_graphics();
+	}
 	--g_cards;
 	delete card;
 }
@@ -435,6 +524,17 @@ void card_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, "show_cover", true);
 	obs_data_set_default_bool(settings, "show_artist", true);
 	obs_data_set_default_bool(settings, "show_album", false);
+	obs_data_set_default_string(settings, "winter_look", "off"); // off for everyone until they turn it on
+	obs_data_set_default_string(settings, "festive_sky", "dusk");
+	obs_data_set_default_string(settings, "festive_tree", "whole");
+	obs_data_set_default_string(settings, "festive_balls", "red");
+	obs_data_set_default_string(settings, "festive_twine", "red");
+	obs_data_set_default_string(settings, "festive_box", "red");
+	obs_data_set_default_string(settings, "festive_bulbs", "multi");
+	obs_data_set_default_int(settings, "festive_bulbs_custom", 0xff20b5ff); // #FFB520
+	obs_data_set_default_string(settings, "festive_light", "warm");
+	obs_data_set_default_string(settings, "festive_blink", "turn");
+	obs_data_set_default_string(settings, "festive_motion", "full");
 	obs_data_set_default_bool(settings, "svc_yandex", true);
 	obs_data_set_default_bool(settings, "svc_vk", true);
 	obs_data_set_default_bool(settings, "svc_spotify", true);
@@ -950,6 +1050,53 @@ bool theme_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settin
 	return true;
 }
 
+// Custom bar color: only with the bar, and not with a festive look (it has its own bar).
+void show_bar_options(obs_properties_t *props, obs_data_t *settings)
+{
+	const bool bar = obs_data_get_bool(settings, "show_progress") && festive_look(settings) == "off";
+	obs_property_set_visible(obs_properties_get(props, "accent_custom"), bar);
+	obs_property_set_visible(obs_properties_get(props, "accent"), bar && obs_data_get_bool(settings, "accent_custom"));
+}
+
+// "Festive look": shows the options of the chosen look and hides those of the ordinary card that it doesn't use (their
+// values stay saved and work again when the look is off). Turning it on fills an empty "Label above the track" with
+// "Now playing 🎄"; text the user wrote is never touched. Turning it off removes that label only if it is still the
+// suggestion. OBS calls this every time the window opens, so winter_label remembers that the label was offered: a label
+// the user cleared while the festive look is on stays empty.
+bool winter_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	const std::string look = festive_look(settings);
+	const bool on = look != "off";
+	auto show = [&](const char *key, bool visible) { obs_property_set_visible(obs_properties_get(props, key), visible); };
+	for (const char *key : {"background", "bg_transparency", "card_outline", "corners", "shadow"})
+		show(key, !on);
+	show_bar_options(props, settings);
+	show("festive_sky", look == "dusk");
+	show("festive_tree", look == "tree");
+	show("festive_balls", look == "tree");
+	show("festive_twine", look == "kraft");
+	show("festive_box", look == "box");
+	show("festive_bulbs", look == "bulbs");
+	show("festive_bulbs_custom",
+	     look == "bulbs" && strcmp(obs_data_get_string(settings, "festive_bulbs"), "custom") == 0);
+	show("festive_light", look == "garland");
+	show("festive_blink", look == "tree" || look == "bulbs" || look == "garland");
+	show("festive_motion", on);
+	const std::string label = obs_data_get_string(settings, "card_label");
+	const char *suggestion = obs_module_text("WinterLook.Label");
+	const bool offered = obs_data_get_bool(settings, "winter_label");
+	if (on && !offered) {
+		if (label.find_first_not_of(" \t\r\n") == std::string::npos)
+			obs_data_set_string(settings, "card_label", suggestion);
+		obs_data_set_bool(settings, "winter_label", true);
+	} else if (!on && offered) {
+		if (label == suggestion)
+			obs_data_set_string(settings, "card_label", "");
+		obs_data_set_bool(settings, "winter_label", false);
+	}
+	return true;
+}
+
 bool status_refresh_clicked(obs_properties_t *props, obs_property_t *, void *data)
 {
 	put_status(props, static_cast<Card *>(data));
@@ -1017,9 +1164,7 @@ obs_property_t *add_list(obs_properties_t *props, const char *key, const char *l
 // «Свой цвет полосы» имеет смысл, только когда полоса включена.
 bool bar_options_changed(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
 {
-	bool bar = obs_data_get_bool(settings, "show_progress");
-	obs_property_set_visible(obs_properties_get(props, "accent_custom"), bar);
-	obs_property_set_visible(obs_properties_get(props, "accent"), bar && obs_data_get_bool(settings, "accent_custom"));
+	show_bar_options(props, settings);
 	return true;
 }
 
@@ -1291,6 +1436,55 @@ void add_no_browser_group(obs_properties_t *props, Card *card)
 }
 #endif
 
+// "Festive look": the look, then only the options that belong to it (winter_changed).
+void add_festive_group(obs_properties_t *props)
+{
+	obs_properties_t *g = obs_properties_create();
+	obs_property_t *winter = add_list(g, "winter_look", "WinterLook",
+					  {{"WinterLook.Off", "off"},
+					   {"WinterLook.Dusk", "dusk"},
+					   {"WinterLook.Tree", "tree"},
+					   {"WinterLook.Kraft", "kraft"},
+					   {"WinterLook.Box", "box"},
+					   {"WinterLook.Bulbs", "bulbs"},
+					   {"WinterLook.Garland", "garland"}});
+	obs_property_set_long_description(winter, obs_module_text("WinterLook.Description"));
+	obs_property_set_modified_callback(winter, winter_changed);
+	add_list(g, "festive_sky", "FestiveSky",
+		 {{"FestiveSky.Dusk", "dusk"}, {"FestiveSky.Night", "night"}, {"FestiveSky.Dawn", "dawn"}});
+	add_list(g, "festive_tree", "FestiveTree", {{"FestiveTree.Whole", "whole"}, {"FestiveTree.Near", "near"}});
+	add_list(g, "festive_balls", "FestiveBalls",
+		 {{"FestiveColor.Red", "red"}, {"FestiveColor.Gold", "gold"}, {"FestiveColor.Blue", "blue"}});
+	add_list(g, "festive_twine", "FestiveTwine",
+		 {{"FestiveColor.Red", "red"}, {"FestiveColor.Green", "green"}, {"FestiveColor.Blue", "blue"}});
+	add_list(g, "festive_box", "FestiveBox",
+		 {{"FestiveColor.Red", "red"},
+		  {"FestiveColor.Green", "green"},
+		  {"FestiveColor.Blue", "blue"},
+		  {"FestiveColor.Pink", "pink"}});
+	obs_property_t *bulbs = add_list(g, "festive_bulbs", "FestiveBulbs",
+					 {{"FestiveBulbs.Multi", "multi"},
+					  {"FestiveBulbs.Warm", "warm"},
+					  {"FestiveBulbs.RedGreen", "redgreen"},
+					  {"FestiveBulbs.Custom", "custom"}});
+	obs_property_set_modified_callback(bulbs, winter_changed);
+	obs_properties_add_color(g, "festive_bulbs_custom", obs_module_text("FestiveBulbs.CustomColor"));
+	add_list(g, "festive_light", "FestiveLight",
+		 {{"FestiveLight.Warm", "warm"}, {"FestiveLight.Cool", "cool"}, {"FestiveLight.Pink", "pink"}});
+	add_list(g, "festive_blink", "FestiveBlink",
+		 {{"FestiveBlink.Turn", "turn"},
+		  {"FestiveBlink.Soft", "soft"},
+		  {"FestiveBlink.Run", "run"},
+		  {"FestiveBlink.Spark", "spark"},
+		  {"FestiveBlink.Still", "still"}});
+	obs_property_t *motion = add_list(g, "festive_motion", "FestiveMotion",
+					  {{"FestiveMotion.Full", "full"},
+					   {"FestiveMotion.Calm", "calm"},
+					   {"FestiveMotion.Off", "off"}});
+	obs_property_set_long_description(motion, obs_module_text("FestiveMotion.Description"));
+	obs_properties_add_group(props, "grp_festive", obs_module_text("Group.Festive"), OBS_GROUP_NORMAL, g);
+}
+
 obs_properties_t *card_properties(void *data)
 {
 	auto *card = static_cast<Card *>(data);
@@ -1377,6 +1571,7 @@ obs_properties_t *card_properties(void *data)
 		obs_properties_add_int(look, "position_margin", obs_module_text("PositionMargin"), 0, 400, 4);
 	obs_property_int_set_suffix(margin, " px");
 	obs_properties_add_group(props, "grp_look", obs_module_text("Group.Look"), OBS_GROUP_NORMAL, look);
+	add_festive_group(props);
 
 	obs_properties_t *time = obs_properties_create();
 	obs_property_t *bar = obs_properties_add_bool(time, "show_progress", obs_module_text("ShowProgress"));
@@ -1477,6 +1672,128 @@ uint32_t card_height(void *data)
 	return card->browser ? obs_source_get_height(card->browser) * 100 / card->look.scale : 0;
 }
 
+// OBS blends in linear light, and its Browser source turns the page's half-transparent colors into darker ones: the glow
+// of bulbs and fir lights becomes a gray halo on a light scene. The festive looks have such light outside the card, so
+// for them the page goes to a texture first and is drawn in two steps that give the colors a browser would show on a
+// black and on a white background: "Keep" dims the scene under the card, separately for red, green and blue, and
+// "Add" puts the card's light on top. Opaque pixels come out the same as without this.
+const char *const kGlowEffect = R"(
+uniform float4x4 ViewProj;
+uniform texture2d image;
+
+sampler_state def_sampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut vert_in)
+{
+	VertInOut vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = vert_in.uv;
+	return vert_out;
+}
+
+float to_linear_channel(float u)
+{
+	return (u <= 0.04045) ? (u / 12.92) : pow((u + 0.055) / 1.055, 2.4);
+}
+
+float3 to_linear(float3 v)
+{
+	return float3(to_linear_channel(v.r), to_linear_channel(v.g), to_linear_channel(v.b));
+}
+
+float4 PSKeep(VertInOut vert_in) : TARGET
+{
+	float4 p = image.Sample(def_sampler, vert_in.uv);
+	float3 light = min(p.rgb, float3(p.a, p.a, p.a));
+	float rest = 1.0 - p.a;
+	float3 cover = float3(1.0, 1.0, 1.0) + to_linear(light) - to_linear(light + float3(rest, rest, rest));
+	return float4(saturate(cover), p.a);
+}
+
+float4 PSAdd(VertInOut vert_in) : TARGET
+{
+	float4 p = image.Sample(def_sampler, vert_in.uv);
+	return float4(to_linear(p.rgb), 0.0);
+}
+
+technique Keep
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSKeep(vert_in);
+	}
+}
+
+technique Add
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSAdd(vert_in);
+	}
+}
+)";
+
+// Returns false when it can't draw; the caller then draws the page the usual way.
+bool draw_with_glow(Card *card)
+{
+	if (card->glow_failed)
+		return false;
+	if (!card->glow) {
+		char *error = nullptr;
+		card->glow = gs_effect_create(kGlowEffect, "trackspin-glow.effect", &error);
+		if (!card->glow) {
+			obs_log(LOG_WARNING, "festive look: the glow effect did not compile: %s", error ? error : "");
+			card->glow_failed = true;
+		}
+		bfree(error);
+		if (!card->glow)
+			return false;
+	}
+	if (!card->page)
+		card->page = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	const uint32_t w = obs_source_get_width(card->browser), h = obs_source_get_height(card->browser);
+	if (!card->page || !w || !h)
+		return false;
+	gs_texrender_reset(card->page);
+	if (!gs_texrender_begin(card->page, w, h))
+		return false;
+	vec4 clear;
+	vec4_zero(&clear);
+	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+	obs_source_video_render(card->browser);
+	gs_texrender_end(card->page);
+	gs_texture_t *page = gs_texrender_get_texture(card->page);
+	if (!page)
+		return false;
+
+	const bool previous = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(true);
+	gs_blend_state_push();
+	gs_effect_set_texture(gs_effect_get_param_by_name(card->glow, "image"), page);
+	gs_blend_function_separate(GS_BLEND_ZERO, GS_BLEND_INVSRCCOLOR, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+	while (gs_effect_loop(card->glow, "Keep"))
+		gs_draw_sprite(page, 0, w, h);
+	gs_effect_set_texture(gs_effect_get_param_by_name(card->glow, "image"), page);
+	gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_ONE, GS_BLEND_ZERO, GS_BLEND_ONE);
+	while (gs_effect_loop(card->glow, "Add"))
+		gs_draw_sprite(page, 0, w, h);
+	gs_blend_state_pop();
+	gs_enable_framebuffer_srgb(previous);
+	return true;
+}
+
 void card_render(void *data, gs_effect_t *)
 {
 	auto *card = static_cast<Card *>(data);
@@ -1485,7 +1802,8 @@ void card_render(void *data, gs_effect_t *)
 	const float k = 100.0f / (float)card->look.scale;
 	gs_matrix_push();
 	gs_matrix_scale3f(k, k, 1.0f);
-	obs_source_video_render(card->browser);
+	if (!card->festive || !draw_with_glow(card))
+		obs_source_video_render(card->browser);
 	gs_matrix_pop();
 }
 
