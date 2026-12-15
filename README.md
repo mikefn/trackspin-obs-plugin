@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://trackspin.app"><img src=".github/images/banner.jpg" alt="Trackspin" width="100%"></a>
+  <a href="https://trackspin.app/?utm_source=github&utm_medium=referral&utm_campaign=readme"><img src=".github/images/banner.jpg" alt="Trackspin" width="100%"></a>
 </p>
 
 <h1 align="center">Trackspin OBS plugin</h1>
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://apps.microsoft.com/detail/9ND2QC0J6T09"><img alt="Get it from the Microsoft Store" src="https://img.shields.io/badge/Microsoft_Store-Get_Trackspin-0078D4?style=for-the-badge&logo=microsoft&logoColor=white"></a>
+  <a href="https://apps.microsoft.com/detail/9ND2QC0J6T09?cid=github_readme"><img alt="Get it from the Microsoft Store" src="https://img.shields.io/badge/Microsoft_Store-Get_Trackspin-0078D4?style=for-the-badge&logo=microsoft&logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -21,10 +21,10 @@
 </p>
 
 <p align="center">
-  <a href="https://trackspin.app">Website</a> ·
-  <a href="https://trackspin.app/guide">Setup guide</a> ·
-  <a href="https://trackspin.app/extension">Browser extension</a> ·
-  <a href="https://trackspin.app/help">Help</a> ·
+  <a href="https://trackspin.app/?utm_source=github&utm_medium=referral&utm_campaign=readme">Website</a> ·
+  <a href="https://trackspin.app/guide?utm_source=github&utm_medium=referral&utm_campaign=readme">Setup guide</a> ·
+  <a href="https://trackspin.app/extension?utm_source=github&utm_medium=referral&utm_campaign=readme">Browser extension</a> ·
+  <a href="https://trackspin.app/help?utm_source=github&utm_medium=referral&utm_campaign=readme">Help</a> ·
   <a href="https://obsproject.com/forum/resources/trackspin.2934/">OBS forum</a> ·
   <a href="README.ru.md">Русский</a>
 </p>
@@ -33,7 +33,7 @@
 
 > [!NOTE]
 > This repository holds the GPL source of `trackspin.dll`, the OBS plugin part of Trackspin. To use Trackspin,
-> install it from the [Microsoft Store](https://apps.microsoft.com/detail/9ND2QC0J6T09): the plugin needs the
+> install it from the [Microsoft Store](https://apps.microsoft.com/detail/9ND2QC0J6T09?cid=github_readme): the plugin needs the
 > Trackspin agent, which comes with the app. See [About this repository](#about-this-repository).
 
 ## Contents
@@ -108,14 +108,14 @@ Amazon Music, Zvuk and YouTube can be turned on in its settings.
 
 ## Get started
 
-1. Install Trackspin from the [Microsoft Store](https://apps.microsoft.com/detail/9ND2QC0J6T09) and open it once. It
+1. Install Trackspin from the [Microsoft Store](https://apps.microsoft.com/detail/9ND2QC0J6T09?cid=github_readme) and open it once. It
    adds the plugin to OBS by itself.
 2. In OBS, click **+** under **Sources** and choose **Trackspin**.
 3. Play music. The card appears on your stream and follows along.
 
 ![Ready in three steps](.github/images/setup.jpg)
 
-Full guide: [trackspin.app/guide](https://trackspin.app/guide). The Microsoft Store keeps Trackspin up to date; after an
+Full guide: [trackspin.app/guide](https://trackspin.app/guide?utm_source=github&utm_medium=referral&utm_campaign=readme). The Microsoft Store keeps Trackspin up to date; after an
 update OBS asks you to restart it when convenient, never during a stream or a recording.
 
 ## How it works
@@ -132,7 +132,7 @@ reads what is playing and serves the card locally; the source shows it in your s
 
 ## About this repository
 
-This is the source code of `trackspin.dll`, the OBS Studio plugin of [Trackspin](https://trackspin.app), licensed
+This is the source code of `trackspin.dll`, the OBS Studio plugin of [Trackspin](https://trackspin.app/?utm_source=github&utm_medium=referral&utm_campaign=readme), licensed
 under the GNU General Public License, version 2 or later (see [LICENSE](LICENSE)). **It is not the whole app:** the
 plugin needs the Trackspin agent, a separate closed-source program that comes with Trackspin. To use Trackspin,
 install it from the Microsoft Store.

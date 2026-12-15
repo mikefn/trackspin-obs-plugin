@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://trackspin.app/ru/"><img src=".github/images/banner.jpg" alt="Trackspin" width="100%"></a>
+  <a href="https://trackspin.app/ru/?utm_source=github&utm_medium=referral&utm_campaign=readme"><img src=".github/images/banner.jpg" alt="Trackspin" width="100%"></a>
 </p>
 
 <h1 align="center">Плагин Trackspin для OBS</h1>
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://apps.microsoft.com/detail/9ND2QC0J6T09"><img alt="Скачать из Microsoft Store" src="https://img.shields.io/badge/Microsoft_Store-Скачать_Trackspin-0078D4?style=for-the-badge&logo=microsoft&logoColor=white"></a>
+  <a href="https://apps.microsoft.com/detail/9ND2QC0J6T09?cid=github_readme"><img alt="Скачать из Microsoft Store" src="https://img.shields.io/badge/Microsoft_Store-Скачать_Trackspin-0078D4?style=for-the-badge&logo=microsoft&logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -21,10 +21,10 @@
 </p>
 
 <p align="center">
-  <a href="https://trackspin.app/ru/">Сайт</a> ·
-  <a href="https://trackspin.app/ru/guide">Инструкция</a> ·
-  <a href="https://trackspin.app/ru/extension">Расширение для браузера</a> ·
-  <a href="https://trackspin.app/ru/help">Помощь</a> ·
+  <a href="https://trackspin.app/ru/?utm_source=github&utm_medium=referral&utm_campaign=readme">Сайт</a> ·
+  <a href="https://trackspin.app/ru/guide?utm_source=github&utm_medium=referral&utm_campaign=readme">Инструкция</a> ·
+  <a href="https://trackspin.app/ru/extension?utm_source=github&utm_medium=referral&utm_campaign=readme">Расширение для браузера</a> ·
+  <a href="https://trackspin.app/ru/help?utm_source=github&utm_medium=referral&utm_campaign=readme">Помощь</a> ·
   <a href="https://obsproject.com/forum/resources/trackspin.2934/">Форум OBS</a> ·
   <a href="README.md">English</a>
 </p>
@@ -33,7 +33,7 @@
 
 > [!NOTE]
 > Здесь лежит исходный код `trackspin.dll`, плагина Trackspin для OBS, по лицензии GPL. Чтобы пользоваться Trackspin,
-> установите его из [Microsoft Store](https://apps.microsoft.com/detail/9ND2QC0J6T09): плагину нужен агент Trackspin,
+> установите его из [Microsoft Store](https://apps.microsoft.com/detail/9ND2QC0J6T09?cid=github_readme): плагину нужен агент Trackspin,
 > который входит в приложение. Подробнее — в разделе [Что в этом репозитории](#что-в-этом-репозитории).
 
 ## Содержание
@@ -109,14 +109,14 @@ Music, Звук и YouTube можно включить в окне расшир�
 
 ## Как начать
 
-1. Установите Trackspin из [Microsoft Store](https://apps.microsoft.com/detail/9ND2QC0J6T09) и один раз откройте его.
+1. Установите Trackspin из [Microsoft Store](https://apps.microsoft.com/detail/9ND2QC0J6T09?cid=github_readme) и один раз откройте его.
    Он сам добавится в OBS.
 2. В OBS в разделе **Источники** нажмите **+** и выберите **Trackspin**.
 3. Включите музыку. Карточка появится на стриме и будет меняться вместе с песней.
 
 ![Готово за три шага](.github/images/setup-ru.jpg)
 
-Подробная инструкция: [trackspin.app/ru/guide](https://trackspin.app/ru/guide). Microsoft Store обновляет Trackspin
+Подробная инструкция: [trackspin.app/ru/guide](https://trackspin.app/ru/guide?utm_source=github&utm_medium=referral&utm_campaign=readme). Microsoft Store обновляет Trackspin
 сам; после обновления OBS предложит перезапуститься, когда удобно, но никогда во время стрима или записи.
 
 ## Как это работает
@@ -133,7 +133,7 @@ flowchart LR
 
 ## Что в этом репозитории
 
-Исходный код `trackspin.dll`, плагина [Trackspin](https://trackspin.app/ru/) для OBS Studio. Лицензия — GNU GPL
+Исходный код `trackspin.dll`, плагина [Trackspin](https://trackspin.app/ru/?utm_source=github&utm_medium=referral&utm_campaign=readme) для OBS Studio. Лицензия — GNU GPL
 версии 2 или новее, см. [LICENSE](LICENSE). **Это не вся программа:** плагину нужен агент Trackspin, отдельная
 программа с закрытым кодом, которая входит в Trackspin. Чтобы пользоваться Trackspin, установите его из
 Microsoft Store.
